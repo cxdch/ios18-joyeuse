@@ -10,14 +10,31 @@ index f96a24595c2abd134f7af2526b88808514d61252..cfbcd8d6b00ca8e4f45333c2514f5eaa
  #include <arm/pmap.h>
  #include <arm/caches_internal.h>
  #include <arm/cpu_internal.h>
-@@ -360,6 +361,19 @@ arm_init(
+@@ -360,6 +361,8 @@ arm_init(
  	DTEntry chosen = NULL;
  	unsigned int dt_entry_size = 0;
  
 +	bergamota_early_mark(1, "arm_init entered (MMU on)");
++
+ 	arm_setup_pre_sign();
+ 
+ 	arm_slide_rebase_and_sign_image();
+@@ -380,6 +383,7 @@ arm_init(
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
++	bergamota_early_mark(2, "PE_init_platform done");
+ 
+ #if __arm64__
+ 	configure_timer_apple_regs();
+@@ -447,6 +451,18 @@ arm_init(
+ #endif
+ 
+ 	ml_parse_cpu_topology();
++	bergamota_early_mark(3, "ml_parse_cpu_topology done");
 +#if defined(BERGAMOTA)
 +	{
-+		/* Progress marker 2: green 64x32 block at x=128 on the framebuffer V=P mapping (outgoing TTBR0 still live). */
++		/* Progress marker 3: green 64x32 block at x=128 on the framebuffer V=P mapping (outgoing TTBR0 still live). */
 +		volatile uint32_t *bergamota_mark_fb = (volatile uint32_t *)(uintptr_t)0x9c000000;
 +		for (unsigned int bergamota_mark_y = 0; bergamota_mark_y < 32u; bergamota_mark_y++) {
 +			for (unsigned int bergamota_mark_x = 0; bergamota_mark_x < 64u; bergamota_mark_x++) {
@@ -26,23 +43,6 @@ index f96a24595c2abd134f7af2526b88808514d61252..cfbcd8d6b00ca8e4f45333c2514f5eaa
 +		}
 +	}
 +#endif
-+
- 	arm_setup_pre_sign();
- 
- 	arm_slide_rebase_and_sign_image();
-@@ -380,6 +394,7 @@ arm_init(
- #endif /* defined(HAS_APPLE_PAC) */
- 
- 	PE_init_platform(FALSE, args); /* Get platform expert set up */
-+	bergamota_early_mark(2, "PE_init_platform done");
- 
- #if __arm64__
- 	configure_timer_apple_regs();
-@@ -447,6 +462,7 @@ arm_init(
- #endif
- 
- 	ml_parse_cpu_topology();
-+	bergamota_early_mark(3, "ml_parse_cpu_topology done");
  
  
  	master_cpu = ml_get_boot_cpu_number();
