@@ -1,18 +1,11 @@
-# Working on ios-beryllium (fork of ios-sweet)
+# Working on ios18-joyeuse (iOS 18.7.12 on Redmi Note 9 Pro, joyeuse)
 
-- Do NOT add a `Co-Authored-By: dipa-studio` (or any other co-author) trailer to commits in this fork; that rule in NOTES.md is upstream ios-sweet's. Credit upstream in README.md only.
-
-- Read `NOTES.md` before starting; it contains the project goal, hardware facts,
-  current blocker, local artifact locations and the next concrete action.
-- The user switches agents frequently. Update the active handoff in `NOTES.md`
-  after each milestone and before stopping. Record commits, CI run IDs, exact
-  build/boot results and unfinished work. Distinguish observations from guesses.
-- Commit completed changes. Use `gh` for GitHub Actions kernel builds and logs.
-  Local single-file cross-compiles are useful before spending a CI run.
-- Device bring-up uses temporary `fastboot boot` images. Preserve the Android
-  installation and partition backups. The user approved (2026-10-15) using
-  internal UFS for iOS and said Android may be deleted: the iOS root goes
-  into the existing `userdata` partition (no GPT changes). Keep bootloaders,
-  recovery, modem, persist and the backups intact, and confirm each
-  destructive step with the user before running it.
-- Keep device dumps, serial numbers and downloaded Apple artifacts out of git.
+- Read `NOTES.md` before starting: goal, facts, artifacts and the next step.
+- The user switches agents often. After each milestone, update the handoff in `NOTES.md`: commits, CI run IDs, boot results, unfinished work. Keep observations apart from guesses.
+- Commit completed changes. Use `gh` for GitHub Actions builds and logs (`gh workflow run xnu.yml`).
+- Do not add `Co-Authored-By` trailers to commits. Credit upstream in `README.md` only.
+- Device bring-up uses temporary `fastboot boot` images. Warn the user before every fastboot command. Ask before any step that erases data (`userdata`, `boot`, erase).
+- Do not touch the partition backups in `../backups/`. Keep bootloaders, modem, persist and the backups intact.
+- Keep device dumps, serial numbers, calibration data, IPSW files, Apple and Qualcomm firmware and images out of git. `research/` and `backups/` are ignored.
+- Code from projects without a license (olaffx/ios-miatoll, qdizax-w/hakios-sm7125) is reference-only. Do not copy it. Ask the user first.
+- `docs/upstream/` holds Bergamota's README and engineering log (beryllium era). The active plan is `NOTES.md`.

@@ -5,7 +5,8 @@
 ios26  iOS 26.6.2 (23G90) for iPhone12,1 (iPhone 11, N104AP): docs/IOS26_FEASIBILITY.md. 26.7.1 is OTA-only
        (payloadv2 archives, no disk images), so the first root is built from the newest IPSW.
        Boot it with an ADT made by `tools/mkadt.py --identity n104ap` (same target-type, N104).
-ios18  iOS 18.7.8 (22H352) for iPhone11,8 (iPhone XR, N841AP), booted with the iPhone X ADT (D22AP).
+ios18  iOS 18.7.12 (22H390) for iPhone11,8 (iPhone XR, N841AP), booted with the iPhone X ADT (D22AP).
+ios18-7-8  iOS 18.7.8 (22H352), the build Bergamota was made on (kept for comparison).
 """
 import os
 import sys
@@ -20,8 +21,8 @@ TARGETS = {
         adt_target='N104',   # ADT target-type the kernel reports (mkadt --identity n104ap)
         adt='enxerto/out/beryllium-n104-2x.adt'),
     'ios18': dict(
-        device='iPhone11,8', version='18.7.8', build='22H352',
-        dmgs=('094-31934-020.dmg.aea', '094-32062-020.dmg.aea', '094-32850-020.dmg'),
+        device='iPhone11,8', version='18.7.12', build='22H390',
+        dmgs=('094-31934-046.dmg.aea', '094-32062-046.dmg.aea', '094-32850-046.dmg'),
         work='research/ios18',
         board='N841',
         adt_target='D22',
@@ -29,6 +30,13 @@ TARGETS = {
         # (the XR's own geometry, 828x1792: 375x812 @2x is no real iPhone and UIKit shows the red rdar:45025538 status bar; also run
         # tools/mg-artwork-xr.sh once per root so MobileGestalt's artwork traits say @2x/1792), then
         # tools/adt-gpufw.py IN OUT --fw research/gpu-fw --zap research/gpu-fw/zap (linux-firmware a630_gmu/sqe, sdm845-mainline a630_zap)
+        adt='enxerto/out/beryllium-hi-2x-xr-gpufw.adt'),
+    'ios18-7-8': dict(
+        device='iPhone11,8', version='18.7.8', build='22H352',
+        dmgs=('094-31934-020.dmg.aea', '094-32062-020.dmg.aea', '094-32850-020.dmg'),
+        work='research/ios18-7-8',
+        board='N841',
+        adt_target='D22',
         adt='enxerto/out/beryllium-hi-2x-xr-gpufw.adt'),
 }
 

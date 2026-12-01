@@ -1,3 +1,0 @@
-[submodule "gpu/metal"]
-	path = gpu/metal
-	url = https://github.com/ry-diffusion/Chlorophyll.git

@@ -1,9 +1,20 @@
-Bergamota is MIT-licensed (LICENSE), with these exceptions:
+ios18-joyeuse
 
-* xnu/: the patches modify Apple's XNU kernel, which is licensed under the
-  Apple Public Source License 2.0 (https://opensource.apple.com/apsl/); the
-  patches and the kernel built from them are distributed under that license.
-* Third-party programs and libraries bundled or built by the tools keep their
-  own licenses (for example tools/berga-tools/LICENSES/).
-* Nothing from Apple's iOS or Qualcomm's firmware is part of this repository;
-  users supply those files themselves.
+iOS 18.7.12 (iPhone XR userland) on the Xiaomi Redmi Note 9 Pro (joyeuse, miatoll family, Qualcomm SM7125).
+Base: a snapshot of ry-diffusion/Bergamota at 11bca72 (commit 8876b2d here), itself a fork of dipa-studio/ios-sweet.
+
+Licenses
+* Everything except xnu/: MIT, see LICENSE. This covers the Bergamota code and the changes made here.
+* xnu/: the patches modify Apple's XNU kernel, which is licensed under the Apple Public Source License 2.0
+  (xnu/LICENSE). The patches and any kernel built from them are distributed under APSL-2.0.
+* Third-party programs and libraries keep their own licenses. Their license files stay next to them
+  (for example tools/berga-tools/LICENSES/ when present, and the header of each third-party file).
+
+Not in this repository
+* Apple's firmware, iOS images, IPSW files, kernelcaches and device trees.
+* Qualcomm and Xiaomi firmware, device dumps, partition backups, serial numbers and calibration data.
+  Users supply their own files. tools/renegade/fetch_local.py reads a local IPSW.
+
+Reference projects read for hardware facts only (no code copied)
+* olaffx/ios-miatoll (Redmi Note 9 Pro, miatoll) and qdizax-w/hakios-sm7125 (miatoll, SM7125).
+  Neither repository has a license file. Their code is not used without permission from the authors.

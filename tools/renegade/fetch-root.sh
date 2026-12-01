@@ -1,6 +1,6 @@
 #!/bin/bash
 # Download the root dmg + SystemOS + AppOS cryptex dmgs of the Renegade target (tools/renegade/targets.py,
-# RENEGADE_TARGET: ios26 = 26.6.2 iPhone12,1, about 9.3 GB; ios18 = 18.7.8 iPhone11,8, about 8.3 GB) and decrypt the AEA ones.
+# RENEGADE_TARGET: ios26 = 26.6.2 iPhone12,1, about 9.3 GB; ios18 = 18.7.12 iPhone11,8, about 8.3 GB) and decrypt the AEA ones. A local IPSW: fetch_local.py.
 # Set FETCH_WITH_IPSW=1 for ipsw's own (RAM-hungry) partial download. Needs ~20 GB free (the .aea files are deleted
 # after decryption). Output: research/<target>/ipsw/<build>__<device>/*.dmg
 set -euo pipefail

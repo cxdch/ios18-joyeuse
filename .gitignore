@@ -12,3 +12,10 @@ xnu/out/
 xnu/out-*/
 __pycache__/
 tools/identity/out/
+# Apple and Xiaomi artifacts, images and partition backups: never committed
+*.ipsw
+*.aea
+*.dmg
+*.img
+*.zip
+backups/
