@@ -63,12 +63,12 @@ Research outputs (ignored by git, under `research/`, and `xnu/out-*/`):
 ## Boot log
 
 1. 2026-12-02, Enxerto without payload (`BOARD=joyeuse CHARGER=0`): ABL ran it (`fastboot boot` OKAY). Photo: the Bergamota fastboot screen is drawn on joyeuse, so the framebuffer works. Status "STARTING", "entered via: no payload". USB dropped. The phone came back as 18d1:d00d and answered `product=joyeuse`, `variant=SM_ UFS`: that was ABL, because Enxerto's product name was `beryllium` (fixed with `-DFB_PRODUCT`). The screen says "Hold Power + Volume Down for the bootloader" (back to ABL).
-2. 2026-12-02, Enxerto + kernel payload (kernel from CI run 46662878741, joyeuse ADT, cmdline `debug=0xc serial=3 cpus=8 keepsyms=1 -noprogress bergamotafb_scale=2 bergamotafb_hz=30 bergamotaarm64e=1`, no root args): `fastboot boot` OKAY (19.2 MB). Screen result: pending (photo requested).
+2. 2026-12-02, Enxerto + kernel payload (kernel from CI run 46662878741, joyeuse ADT, cmdline `debug=0xc serial=3 cpus=8 keepsyms=1 -noprogress bergamotafb_scale=2 bergamotafb_hz=30 bergamotaarm64e=1`, no root args): `fastboot boot` OKAY (19.2 MB). Photo: Enxerto's splash stays ("BERGAMOTA, iOS 18 / REDMI NOTE 10 PRO, STARTING IOS"; the label is the sweet text, fixed later). A small white 64x32 block sits in the bottom-left corner of the portrait screen: the kernel's first stage (`start.s`, MMU off). No early-console text and no further change, so the kernel stops after `start.s` stage 0 (not yet located).
 
 ## State (2026-12-02)
 
 - Done: CI baseline run 46662878741 (success). Kernel artifact downloaded (not committed).
-- Done: boot test 1 (Enxerto, screen works) and boot test 2 (Enxerto + kernel payload, `fastboot boot` OK). Screen result of test 2: pending.
+- Done: boot test 1 (Enxerto, screen works) and boot test 2 (Enxerto + kernel payload, `fastboot boot` OK). Test 2 result: the kernel's stage-0 block shows, then nothing (location of the stop: unknown). Kernel progress bands are in progress (CI run 46669692984).
 - Running: root build (`sudo -E renegade root --no-jb --no-bglrender`), in the dyld shared cache stage at the last check.
 - Not verified: Enxerto USB fastboot after the QUSB2 fix, kernel USB, touch, storage.
 - Phone: in ABL fastboot at the last check (product `joyeuse`). Boot test 2 may have moved it on.
@@ -100,4 +100,5 @@ Research outputs (ignored by git, under `research/`, and `xnu/out-*/`):
 - 2026-12-02: `tools/mkadt.py --board joyeuse` (compat `xiaomi,joyeuse|xiaomi,sweet|qcom,sm7125`, needs `--highmem`). ADT built with the iPhone X DeviceTree.
 - 2026-12-02: boot test 1: Enxerto on joyeuse, screen OK, USB not up.
 - 2026-12-02: Enxerto QUSB2 base and init sequence for `BOARD_JOYEUSE` (usb_power.c, usb_dwc3.c); `FB_PRODUCT` joyeuse in build.sh. Commit: see `git log`.
-- 2026-12-02: boot test 2: Enxerto + kernel payload, `fastboot boot` OK. Result pending.
+- 2026-12-02: boot test 2: Enxerto + kernel payload, `fastboot boot` OK. Photo: white stage-0 block seen, no further output.
+- 2026-12-02: kernel progress bands added to xnu patch 0010: red block (x=64) in `start.s` after the bootstrap tables (MMU off), green block (x=128) at `arm_init` entry. Enxerto label `REDMI NOTE 9 PRO`. CI run 46669692984 (kernel) started; commit "Kernel bring-up markers for joyeuse".
