@@ -34,7 +34,7 @@ QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE = 0x08000000, 0x080a0000, 62500000
 QEMU_VTIMER_INTID = 27
 
 # Per-board differences; GIC, UFS, timer and the SoC window are the same on
-# SM7150 (sweet) and SDM845 (beryllium, Poco F1).
+# SM7150 (sweet), SDM845 (beryllium, Poco F1) and SM7125 (joyeuse, Redmi Note 9 Pro).
 # Synthetic locally administered Bluetooth address (not the phone's): /chosen
 # mac-address-bluetooth0 and /arm-io/bluetooth local-mac-address, and what the
 # kernel writes into the WCN3990 with the QCA set-BD_ADDR vendor command.
@@ -70,6 +70,14 @@ BOARDS = {
         # /arm-io/bluetooth for bluetoothd/BlueTool (docs/BT_IOS_TRANSPORT.md 3.2). Bergamota has no
         # Bluetooth driver: the node is beryllium only.
         bluetooth=True),
+    'joyeuse': dict(
+        # cont_splash_region@9c000000 (0x1700000), 1080x2400: the stock DTB of the Redmi Note 9 Pro, as sweet.
+        # Needs --highmem: the low RAM window is not measured yet (see build()).
+        fb=(0x9c000000, 0x1700000), fb_wh=(1080, 2400),
+        # 'xiaomi,sweet' stays: BergamotaPlatformExpert matches it
+        compat=['xiaomi,joyeuse', 'xiaomi,sweet', 'qcom,sm7125'],
+        # 0-5 Cortex-A55, 6-7 Cortex-A76 (as sweet)
+        cpu_compat='qcom,kryo470', big_from=6, freqs=(1804800000, 2304000000)),
 }
 
 BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
@@ -157,6 +165,8 @@ def build(seed=None, qemu=False, highmem=False, board='sweet', display_scale=3, 
     ident = IDENTITIES[identity]
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-bergamota.py)."""
     b = BOARDS[board]
+    if board == 'joyeuse' and not highmem and not qemu:
+        raise SystemExit('--board joyeuse needs --highmem: the low RAM window is not measured yet')
     phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
     if board != 'sweet' and not qemu:
         if not highmem:

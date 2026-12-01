@@ -1,11 +1,12 @@
 #!/bin/bash
 # Build Enxerto (the bootloader) and wrap it in an Android boot.img that ABL accepts.
-#   BOARD=sweet (default)  boot.img v2 mirroring the stock PixelOS header, DTB in the header
-#   BOARD=beryllium        boot.img v1, Image.gz + appended DTB like the Poco F1 ROM (SDM845 ABL)
+#   BOARD=joyeuse (default) boot.img v2, the stock DTB in the header (Redmi Note 9 Pro, SM7125)
+#   BOARD=beryllium         boot.img v1, Image.gz + appended DTB like the Poco F1 ROM (SDM845 ABL)
+#   BOARD=sweet             boot.img v2 mirroring the stock PixelOS header (Redmi Note 10 Pro)
 # Usage: [BOARD=..] [DTB=..] ./build.sh [payload.bin]
 set -euo pipefail
 cd "$(dirname "$0")"
-BOARD=${BOARD:-bergamota}
+BOARD=${BOARD:-joyeuse}
 # Linux cross toolchain if present, else the bare-metal one (Homebrew aarch64-elf-gcc on macOS)
 if [ -z "${CROSS:-}" ]; then
 	if command -v aarch64-linux-gnu-gcc >/dev/null; then CROSS=aarch64-linux-gnu-; else CROSS=aarch64-elf-; fi
@@ -29,6 +30,7 @@ CFLAGS="-O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align
 case $BOARD in
 sweet)		DTB=${DTB:-../dtb/boot_unpacked/dtb} ;;
 beryllium)	DTB=${DTB:-../dtb/beryllium/dtb}; CFLAGS="$CFLAGS -DBOARD_BERYLLIUM" ;;
+joyeuse)	DTB=${DTB:-../research/joyeuse/dtb/dtb}; CFLAGS="$CFLAGS -DBOARD_JOYEUSE" ;;
 *)		echo "error: unknown BOARD=$BOARD" >&2; exit 1 ;;
 esac
 [ -f "$DTB" ] || { echo "error: $DTB missing (stock DTB of the phone, see README)" >&2; exit 1; }

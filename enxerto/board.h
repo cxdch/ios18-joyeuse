@@ -12,6 +12,14 @@
 #define FB_H			2246
 /* sdm845 imem@146bf000, restart_reason@65c */
 #define IMEM_RESTART_REASON	0x146bf65cUL
+#elif defined(BOARD_JOYEUSE)
+#define BOARD_NAME		"joyeuse"
+/* Redmi Note 9 Pro (SM7125 "ATOLL-AB"): the stock DTB's cont_splash_region@9c000000 (1080x2400) and
+ * qcom,msm-imem@146aa000 are the same as sweet's; the GIC, UFS and PSHOLD bases below are shared too. */
+#define FB_BASE			0x9c000000UL
+#define FB_W			1080
+#define FB_H			2400
+#define IMEM_RESTART_REASON	0x146aa65cUL
 #else
 #define BOARD_NAME		"sweet"
 /* reserved-memory cont_splash_region@9c000000 */
