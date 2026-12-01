@@ -36,7 +36,11 @@ static const uint32_t usb_cbcr[] = {
 #define N_CBCR		(sizeof usb_cbcr / sizeof usb_cbcr[0])
 
 #define DWC3_BASE	0x0a600000UL
+#if defined(BOARD_JOYEUSE)
+#define QUSB2_BASE	0x088e3000UL	/* SM7125: qusb@88e3000 (joyeuse stock DT) */
+#else
 #define QUSB2_BASE	0x088e2000UL
+#endif
 #define QUSB2_PWR_CTRL1	0x210
 #define QUSB2_PLL_STATUS 0x1a0
 #define QUSB2_PWR_DOWN	0x01u

@@ -30,7 +30,7 @@ CFLAGS="-O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align
 case $BOARD in
 sweet)		DTB=${DTB:-../dtb/boot_unpacked/dtb} ;;
 beryllium)	DTB=${DTB:-../dtb/beryllium/dtb}; CFLAGS="$CFLAGS -DBOARD_BERYLLIUM" ;;
-joyeuse)	DTB=${DTB:-../research/joyeuse/dtb/dtb}; CFLAGS="$CFLAGS -DBOARD_JOYEUSE" ;;
+joyeuse)	DTB=${DTB:-../research/joyeuse/dtb/dtb}; CFLAGS="$CFLAGS -DBOARD_JOYEUSE -DFB_PRODUCT=\"joyeuse\"" ;;
 *)		echo "error: unknown BOARD=$BOARD" >&2; exit 1 ;;
 esac
 [ -f "$DTB" ] || { echo "error: $DTB missing (stock DTB of the phone, see README)" >&2; exit 1; }
