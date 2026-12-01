@@ -76,7 +76,7 @@ index 0000000000000000000000000000000000000000..c312ca65ca1765c61e286922dcef60cd
 +
 +#define DWC3_PA                 0x0a600000
 +#define DWC3_SIZE               0x0000d000
-+#define QUSB2_PA                0x088e2000
++#define QUSB2_PA                (bergamota_board_is("xiaomi,joyeuse") ? 0x088e3000UL : 0x088e2000UL)
 +#define QUSB2_SIZE              0x00000400
 +
 +static uint32_t

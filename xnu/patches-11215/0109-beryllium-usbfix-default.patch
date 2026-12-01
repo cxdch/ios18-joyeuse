@@ -8,11 +8,11 @@ index 2ddc8c01210a761f8a715293c3759b8449dd25c6..aaf91f3d36cdc34671c1b6ed227aa14a
  {
 -	int fix = 0;
 +	/*
-+	 * Default on for the Poco F1: with it the gadget enumerates and carries
++	 * Default on for the Poco F1 and joyeuse: with it the gadget enumerates and carries
 +	 * traffic (2026-10-20, boots 0105u/0108l); QUSB2 PWR_CTRL1.POWER_DOWN
 +	 * left set by ABL was the cause. bergamotausbfix=0 turns it off.
 +	 */
-+	int fix = bergamota_board_beryllium() ? 1 : 0;
++	int fix = (bergamota_board_beryllium() || bergamota_board_is("xiaomi,joyeuse")) ? 1 : 0;
  	PE_parse_boot_argn("bergamotausbfix", &fix, sizeof(fix));
  	return fix == 1 ? 7 : (fix & 7);
  }
