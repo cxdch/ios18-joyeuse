@@ -10,16 +10,17 @@ index f96a24595c2abd134f7af2526b88808514d61252..cfbcd8d6b00ca8e4f45333c2514f5eaa
  #include <arm/pmap.h>
  #include <arm/caches_internal.h>
  #include <arm/cpu_internal.h>
-@@ -360,6 +361,8 @@ arm_init(
+@@ -360,6 +361,9 @@ arm_init(
  	DTEntry chosen = NULL;
  	unsigned int dt_entry_size = 0;
  
 +	bergamota_early_mark(1, "arm_init entered (MMU on)");
++	bergamota_early_band(2, 0xff00ff00u);
 +
  	arm_setup_pre_sign();
  
  	arm_slide_rebase_and_sign_image();
-@@ -380,6 +383,7 @@ arm_init(
+@@ -380,6 +384,7 @@ arm_init(
  #endif /* defined(HAS_APPLE_PAC) */
  
  	PE_init_platform(FALSE, args); /* Get platform expert set up */
@@ -27,7 +28,7 @@ index f96a24595c2abd134f7af2526b88808514d61252..cfbcd8d6b00ca8e4f45333c2514f5eaa
  
  #if __arm64__
  	configure_timer_apple_regs();
-@@ -447,6 +451,7 @@ arm_init(
+@@ -447,6 +452,7 @@ arm_init(
  #endif
  
  	ml_parse_cpu_topology();
@@ -35,7 +36,7 @@ index f96a24595c2abd134f7af2526b88808514d61252..cfbcd8d6b00ca8e4f45333c2514f5eaa
  
  
  	master_cpu = ml_get_boot_cpu_number();
-@@ -478,11 +483,13 @@ arm_init(
+@@ -478,11 +484,13 @@ arm_init(
  	 */
  	thread->machine.preemption_count = 0;
  	cpu_bootstrap();
@@ -49,7 +50,7 @@ index f96a24595c2abd134f7af2526b88808514d61252..cfbcd8d6b00ca8e4f45333c2514f5eaa
  
  	/*
  	 * Initialize the timer callout world
-@@ -491,6 +498,7 @@ arm_init(
+@@ -491,6 +499,7 @@ arm_init(
  
  	cpu_init();
  
@@ -57,7 +58,7 @@ index f96a24595c2abd134f7af2526b88808514d61252..cfbcd8d6b00ca8e4f45333c2514f5eaa
  	processor_bootstrap();
  
  	if (PE_parse_boot_argn("maxmem", &maxmem, sizeof(maxmem))) {
-@@ -563,6 +571,7 @@ arm_init(
+@@ -563,6 +572,7 @@ arm_init(
  	gDramSize = *dram_size;
  
  
@@ -116,7 +117,7 @@ index 637617a4b463e3193b909d76cea363783106fa61..73c168d0c8ecc43624f7e360487a4b65
  	// Set low reset vector before attempting any loads
  	adrp	x0, EXT(LowExceptionVectorBase)@page
  	add		x0, x0, EXT(LowExceptionVectorBase)@pageoff
-@@ -618,6 +637,23 @@ Lkernelcache_base_found:
+@@ -618,6 +637,39 @@ Lkernelcache_base_found:
  	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
  	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
  
@@ -135,6 +136,22 @@ index 637617a4b463e3193b909d76cea363783106fa61..73c168d0c8ecc43624f7e360487a4b65
 +	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
 +	add		x13, x25, #(2 * PGBYTES)
 +	str		x11, [x13, x12, lsl #TTE_SHIFT]
++	/* Stage 1: red 64x32 band at x=64 after the bootstrap tables, MMU still off. */
++	MOV64	x10, (0x9c000000 + 2368 * 4320 + 64 * 4)
++	MOV64	x11, 0xffff0000
++	mov		x12, #32
++	mov		x14, #4320
++Lbergamota_band1_row:
++	mov		x13, #64
++	mov		x15, x10
++Lbergamota_band1_pixel:
++	str		w11, [x15], #4
++	subs	x13, x13, #1
++	b.ne	Lbergamota_band1_pixel
++	add		x10, x10, x14
++	subs	x12, x12, #1
++	b.ne	Lbergamota_band1_row
++	dsb		sy
 +#endif
 +
  	/* Ensure TTEs are visible */
@@ -145,7 +162,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..8f4c8088f971fa2b31bb8f3512d15246a81a391d
 --- /dev/null
 +++ b/osfmk/arm64/bergamota_early.c
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,145 @@
 +/*
 + * Redmi Note 10 Pro bootstrap console. No allocation, locks, ADT parsing or
 + * per-CPU state: panic() can reach this before a current thread exists.
@@ -275,13 +292,28 @@ index 0000000000000000000000000000000000000000..8f4c8088f971fa2b31bb8f3512d15246
 +	early_disabled = 1;
 +	__asm__ volatile("dsb sy" ::: "memory");
 +}
++void
++bergamota_early_band(unsigned int stage, unsigned int argb)
++{
++	if (early_disabled) {
++		return;
++	}
++	for (unsigned int y = 0; y < 32u; y++) {
++		volatile uint32_t *line = EARLY_FB + (2368u + y) * EARLY_STRIDE + 64u * stage;
++		for (unsigned int x = 0; x < 64u; x++) {
++			line[x] = argb;
++		}
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
 +#endif /* BERGAMOTA */
 diff --git a/osfmk/arm64/bergamota_early.h b/osfmk/arm64/bergamota_early.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..fbbc827560fd6e411bc134a8b039260ba860beed
 --- /dev/null
 +++ b/osfmk/arm64/bergamota_early.h
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,28 @@
 +/* Early screen diagnostics, valid only while the bootstrap TTBR0 is live. */
 +#ifndef _ARM64_BERGAMOTA_EARLY_H_
 +#define _ARM64_BERGAMOTA_EARLY_H_
@@ -294,6 +326,7 @@ index 0000000000000000000000000000000000000000..fbbc827560fd6e411bc134a8b039260b
 +void bergamota_early_putc(char c);
 +void bergamota_early_panic(const char *fmt, va_list *args);
 +void bergamota_early_disable(void);
++void bergamota_early_band(unsigned int stage, unsigned int argb);
 +#else
 +static inline void bergamota_early_mark(unsigned int stage, const char *label)
 +{
@@ -301,6 +334,11 @@ index 0000000000000000000000000000000000000000..fbbc827560fd6e411bc134a8b039260b
 +	(void)label;
 +}
 +static inline void bergamota_early_disable(void) {}
++static inline void bergamota_early_band(unsigned int stage, unsigned int argb)
++{
++	(void)stage;
++	(void)argb;
++}
 +#endif
 +
 +#endif
