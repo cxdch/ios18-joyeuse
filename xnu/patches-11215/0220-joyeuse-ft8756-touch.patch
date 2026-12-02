@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/bergamota_touch.c b/bsd/dev/bergamota_touch.c
-index b127d05..ea13469 100644
+index b127d05..d8871bb 100644
 --- a/bsd/dev/bergamota_touch.c
 +++ b/bsd/dev/bergamota_touch.c
 @@ -34,6 +34,8 @@ extern int bergamota_rpmh_vreg_enable(const char *res, unsigned mv);
@@ -23,7 +23,7 @@ index b127d05..ea13469 100644
  		printf("BERGAMOTA TOUCH: MMIO mapping failed\n");
  		goto out;
  	}
-+	/* joyeuse: the touch is a FocalTech FT8756 on bit-banged SPI (SE11 gpio53-56) */
++	/* joyeuse: FocalTech FT8756 on bit-banged SPI (SE11 gpio53-56) */
 +	if (bergamota_board_is("xiaomi,joyeuse") && bergamota_touch_fts_init()) {
 +		st.kind = TOUCH_FT8756SPI;
 +		goto selected;
@@ -47,28 +47,16 @@ index b127d05..ea13469 100644
  			    st.kind == TOUCH_NVT ? touch_novatek() :
  			    st.kind == TOUCH_FT8719 ? touch_ft8719() : touch_focaltech();
  			if (err) {
-diff --git a/bsd/dev/bergamota_touch_fts.c b/bsd/dev/bergamota_touch_fts.c
-new file mode 100644
-index 0000000..fcf2207
---- /dev/null
-+++ b/bsd/dev/bergamota_touch_fts.c
-@@ -0,0 +1,11820 @@
-+/*
-+ * FocalTech FT8756 (TDDI of the Huaxing panel) over bit-banged SPI.
-+ * joyeuse: QUP SE11 pins gpio53-56 in the WEST TLMM tile; reset gpio 8,
-+ * IRQ gpio 9 (stock DTBO touchscreen node). Ported from olaffx/ios-miatoll
-+ * xnu/patches/0098-sweet-ft8756-spi.patch (see NOTICE).
-+ */
-+#include <sys/param.h>
-+#include <sys/systm.h>
-+#include <sys/errno.h>
-+#include <machine/machine_routines.h>
-+#include <pexpert/pexpert.h>
+@@ -1235,3 +1245,11812 @@ bergamota_touch_init(void)
+ 	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
 +
++/* ------------------------------------------------------------------ */
++/* FocalTech FT8756 (joyeuse TDDI) over bit-banged SPI, ported from    */
++/* olaffx/ios-miatoll xnu/patches/0098-sweet-ft8756-spi.patch (NOTICE).*/
++/* ------------------------------------------------------------------ */
 +#define TOUCH_WEST_PA    0x03500000u
-+#define TOUCH_NORTH_PA   0x03900000u
-+#define TOUCH_GPIO_CFG(n) ((uint32_t)(n) * 0x1000u)
-+#define TOUCH_GPIO_IO(n)  (TOUCH_GPIO_CFG(n) + 4u)
 +
 +#define FTS_WRITE_CMD        0x00u
 +#define FTS_READ_CMD         0xa0u
@@ -104,7 +92,6 @@ index 0000000..fcf2207
 +#define FTS_X_MAX            1079u
 +#define FTS_Y_MAX            2399u
 +
-+extern void bergamota_hid_touch(int finger, int down, int x, int y);
 +
 +static struct {
 +	vm_offset_t gpio, gpio_w;
@@ -11873,14 +11860,3 @@ index 0000000..fcf2207
 +	}
 +	return 0;
 +}
-diff --git a/bsd/conf/files b/bsd/conf/files
---- a/bsd/conf/files
-+++ b/bsd/conf/files
-@@ -109,6 +109,7 @@ bsd/dev/random/randomdev.c		standard
- bsd/dev/memdev.c			standard
- bsd/dev/bergamota_ufs.c			standard
- bsd/dev/bergamota_sample.c			standard
- bsd/dev/bergamota_keys.c			standard
- bsd/dev/bergamota_touch.c			standard
-+bsd/dev/bergamota_touch_fts.c			standard
- bsd/dev/mem.c				standard
