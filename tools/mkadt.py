@@ -96,6 +96,8 @@ D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../researc
 #   ipsw extract -r --dtree -o DIR <OTA URL>; ipsw img4 im4p extract DIR/.../DeviceTree.n104ap.im4p -o n104ap.adt
 IDENTITIES = {
     'd22ap': dict(target='D22AP', machine='iPhone10,3', target_type='D22', adt=D22AP_ADT),
+    'n841ap': dict(target='N841AP', machine='iPhone11,8', target_type='N841',
+                   adt=os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/joyeuse/n841ap.adt')),
     'n104ap': dict(target='N104AP', machine='iPhone12,1', target_type='N104',
                    adt=os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ios26/n104ap.adt')),
 }
