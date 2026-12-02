@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/bergamota_touch.c b/bsd/dev/bergamota_touch.c
-index b127d05..d8871bb 100644
+index b127d05..fd303ac 100644
 --- a/bsd/dev/bergamota_touch.c
 +++ b/bsd/dev/bergamota_touch.c
 @@ -34,6 +34,8 @@ extern int bergamota_rpmh_vreg_enable(const char *res, unsigned mv);
@@ -47,17 +47,18 @@ index b127d05..d8871bb 100644
  			    st.kind == TOUCH_NVT ? touch_novatek() :
  			    st.kind == TOUCH_FT8719 ? touch_ft8719() : touch_focaltech();
  			if (err) {
-@@ -1235,3 +1245,11812 @@ bergamota_touch_init(void)
+@@ -1235,3 +1245,11897 @@ bergamota_touch_init(void)
  	}
  }
  #endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
 +
-+/* ------------------------------------------------------------------ */
-+/* FocalTech FT8756 (joyeuse TDDI) over bit-banged SPI, ported from    */
-+/* olaffx/ios-miatoll xnu/patches/0098-sweet-ft8756-spi.patch (NOTICE).*/
-+/* ------------------------------------------------------------------ */
++/*
++ * FocalTech FT8756 (TDDI of the Huaxing panel) over bit-banged SPI.
++ * joyeuse: QUP SE11 pins gpio53-56 in the WEST TLMM tile; reset gpio 8,
++ * IRQ gpio 9. Ported from olaffx/ios-miatoll xnu/patches/0098-sweet-ft8756-spi.patch
++ * (see NOTICE).
++ */
 +#define TOUCH_WEST_PA    0x03500000u
-+
 +#define FTS_WRITE_CMD        0x00u
 +#define FTS_READ_CMD         0xa0u
 +#define FTS_SPI_DUMMY        3u
@@ -89,9 +90,6 @@ index b127d05..d8871bb 100644
 +#define FTS_READ_BOOTID_TRY  3u
 +#define FTS_ECC_FINISH_TRY   100u
 +#define FTS_TOUCH_MAX        10
-+#define FTS_X_MAX            1079u
-+#define FTS_Y_MAX            2399u
-+
 +
 +static struct {
 +	vm_offset_t gpio, gpio_w;
@@ -131,16 +129,22 @@ index b127d05..d8871bb 100644
 +
 +static vm_offset_t
 +fts_pad(unsigned pin)
++{
 +	return (pin >= 49u && pin <= 63u) ? fts.gpio_w : fts.gpio;
-+ * Absolute TLMM config write used by the miatoll bit-bang paths: no
-+ * read-modify-write, so a garbage read cannot mask the mux/pull/OE fields.
++}
++
++static void
 +fts_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out, bool high)
++{
 +	vm_offset_t gpio = fts_pad(pin);
 +	if (out) {
 +		fts_wr(gpio, TOUCH_GPIO_IO(pin),
 +		    (fts_rd(gpio, TOUCH_GPIO_IO(pin)) & ~2u) | (high ? 2u : 0u));
++	}
 +	fts_wr(gpio, TOUCH_GPIO_CFG(pin),
 +	    (mux << 2) | pull | (drive << 6) | (out ? 0x200u : 0u));
++}
++
 +/* ---- FocalTech FT8756 over bit-banged SPI (miatoll qup15 gpio53-56) ----
 + * DT: spi@a94000 (qcom,spi-geni, SE11) qupv3_se11_spi_active pins 53-56
 + * function qup15 — all four are in the WEST TLMM tile (pinctrl-atoll.c
@@ -156,25 +160,38 @@ index b127d05..d8871bb 100644
 +	{56, 53, 55, 54}, {56, 55, 53, 54}, {56, 54, 55, 53}, {56, 55, 54, 53},
 +};
 +#define FTS_MAP_COUNT (sizeof(fts_maps) / sizeof(fts_maps[0]))
++
 +static uint8_t fts_txbuf[FTS_PACKET + 64];
 +static uint8_t fts_rxbuf[FTS_PACKET + 64];
++
++static void
 +fts_io(unsigned pin, bool high)
++{
 +	vm_offset_t gpio = fts_pad(pin);
 +	uint32_t io = fts_rd(gpio, TOUCH_GPIO_IO(pin));
 +	fts_wr(gpio, TOUCH_GPIO_IO(pin), high ? (io | 2u) : (io & ~2u));
++}
++
 +static bool
 +fts_in(unsigned pin)
++{
 +	return (fts_rd(fts_pad(pin), TOUCH_GPIO_IO(pin)) & 1u) != 0;
++}
++
 +static void
 +fts_spi_cfg(void)
++{
 +	/* SPI mode 0: CLK idles low, CS idles high, 8 mA edges (DT: 6 mA). */
 +	fts_gpio(fts.sp_clk, 0, 0, 3, true, false);
 +	fts_gpio(fts.sp_mosi, 0, 0, 3, true, false);
 +	fts_gpio(fts.sp_cs, 0, 0, 3, true, true);
 +	fts_gpio(fts.sp_miso, 0, 3, 3, false, false);
++}
++
 +/* MSB first, sample on the rising edge; rx may be NULL for write-only. */
 +static void
 +fts_xfer(const uint8_t *tx, uint8_t *rx, unsigned len)
++{
 +	fts_io(fts.sp_cs, false);
 +	for (unsigned i = 0; i < len; ++i) {
 +		uint8_t in = 0;
@@ -185,10 +202,13 @@ index b127d05..d8871bb 100644
 +			fts_delay(FTS_SPI_HALF);
 +			if (fts_in(fts.sp_miso)) {
 +				in |= (uint8_t)(1u << b);
++			}
 +			fts_io(fts.sp_clk, false);
 +		}
 +		if (rx) {
 +			rx[i] = in;
++		}
++	}
 +	fts_io(fts.sp_cs, true);
 +	fts_delay(FTS_CS_DELAY);
 +}
@@ -203,6 +223,8 @@ index b127d05..d8871bb 100644
 +		for (unsigned j = 0; j < 8; ++j) {
 +			crc = (crc & 1u) ? (uint16_t)((crc >> 1) ^ 0x8408u)
 +			                : (uint16_t)(crc >> 1);
++		}
++	}
 +	return crc;
 +}
 +
@@ -217,11 +239,17 @@ index b127d05..d8871bb 100644
 +			ecc = (ecc & 1u) ? (uint16_t)((ecc >> 1) ^ 0x8408u)
 +			                : (uint16_t)(ecc >> 1);
 +		}
++	}
 +	return ecc;
++}
++
 +/* Frame [reg, 0x00, lenhi, lenlo, 3 dummy, dlen data]; status rx[3] & 0xA0 == 0. */
++static int
 +fts_write2(uint8_t reg, const uint8_t *data, unsigned dlen)
++{
 +	if (dlen > FTS_PACKET || (dlen && !data)) {
 +		return EIO;
++	}
 +	fts_txbuf[0] = reg;
 +	fts_txbuf[1] = FTS_WRITE_CMD;
 +	fts_txbuf[2] = (uint8_t)(dlen >> 8);
@@ -236,8 +264,10 @@ index b127d05..d8871bb 100644
 +		fts_xfer(fts_txbuf, fts_rxbuf, len);
 +		if ((fts_rxbuf[3] & 0xa0u) == 0) {
 +			return 0;
++		}
 +		if (i + 1u == FTS_SPI_RETRY) {
 +			printf("BERGAMOTA TOUCH: fts wr %#x status=%#x\n", reg, fts_rxbuf[3]);
++		}
 +	}
 +	return EIO;
 +}
@@ -263,31 +293,50 @@ index b127d05..d8871bb 100644
 +			    fts_rxbuf[8 + dlen] == (uint8_t)(crc >> 8)) {
 +				memcpy(data, fts_rxbuf + 7, dlen);
 +				return 0;
++			}
 +			if (i + 1u == FTS_SPI_RETRY) {
 +				printf("BERGAMOTA TOUCH: fts rd %#x crc bad (want %02x%02x got %02x%02x)\n",
 +				    cmd[0], (uint8_t)crc, (uint8_t)(crc >> 8),
 +				    fts_rxbuf[7 + dlen], fts_rxbuf[8 + dlen]);
++			}
 +		} else if (i + 1u == FTS_SPI_RETRY) {
 +			printf("BERGAMOTA TOUCH: fts rd %#x status=%#x\n", cmd[0], fts_rxbuf[3]);
++		}
++	}
 +	return EIO;
++}
++
 +/* fts_reset_proc: active-low pulse, then optional high wait in ms. */
++static void
 +fts_reset(unsigned hdelay_ms)
++{
 +	fts_gpio(8, 0, 3, 3, true, false);
 +	fts_sleep_ms(1);
 +	fts_gpio(8, 0, 3, 3, true, true);
 +	if (hdelay_ms) {
 +		fts_sleep_ms(hdelay_ms);
++	}
++}
++
 +static int
 +fts_check_bootid(void)
++{
 +	uint8_t id[2] = {0, 0};
 +	uint8_t cmd[4] = {FTS_CMD_READ_ID, 0, 0, 0};
 +	int err = fts_read(cmd, 4, id, 2);
 +	if (!err && id[0] == 0x87 && id[1] == 0x56) {
++		return 0;
++	}
 +	if (!err) {
 +		err = EIO;
++	}
 +	return err;
++}
++
 +/* fts_get_ic_information: reset, 0x55 0xAA, boot id must be 8756 or F7A6. */
++static int
 +fts_identify(void)
++{
 +	for (unsigned cnt = 0; cnt < 3; ++cnt) {
 +		fts_reset(0);
 +		fts_sleep_ms(FTS_CMD_START_DELAY);
@@ -302,8 +351,11 @@ index b127d05..d8871bb 100644
 +			    ((id[0] == 0x87 && id[1] == 0x56) ||
 +			     (id[0] == 0xf7 && id[1] == 0xa6))) {
 +				return 0;
++			}
 +			if (!err) {
 +				err = EIO;
++			}
++		}
 +		printf("BERGAMOTA TOUCH: fts identify try=%u err=%d\n", cnt, err);
 +	}
 +	return EIO;
@@ -325,6 +377,10 @@ index b127d05..d8871bb 100644
 +				if (!err) {
 +					printf("BERGAMOTA TOUCH: fts boot env at reset=%u try=%u\n", i, j);
 +					return 0;
++				}
++			}
++		}
++	}
 +	printf("BERGAMOTA TOUCH: fts enter boot environment failed\n");
 +	return EIO;
 +}
@@ -342,19 +398,27 @@ index b127d05..d8871bb 100644
 +		uint32_t plen = len - off;
 +		if (plen > FTS_PACKET) {
 +			plen = FTS_PACKET;
++		}
 +		uint8_t a[3] = {(uint8_t)(addr >> 16), (uint8_t)(addr >> 8), (uint8_t)addr};
 +		int err = fts_write2(FTS_SET_PRAM_ADDR, a, 3);
 +		if (err) {
 +			printf("BERGAMOTA TOUCH: fts set addr %#x err=%d\n", addr, err);
 +			return err;
++		}
 +		err = fts_write2(FTS_WRITE_PRAM, buf + off, plen);
 +		if (err) {
 +			printf("BERGAMOTA TOUCH: fts pram write off=%u err=%d\n", off, err);
 +			return err;
 +		}
 +		off += plen;
++	}
++	return 0;
++}
++
 +/* Chunks of 32766: TP ECC (0xCC/0xCE poll, 0xCD read) vs host AL2 ECC. */
++static int
 +fts_ecc_check(const uint8_t *buf, uint32_t len, uint32_t saddr)
++{
 +	for (uint32_t off = 0; off < len; ) {
 +		uint32_t chunk = len - off;
 +		if (chunk > FTS_ECCHUNK) {
@@ -364,12 +428,18 @@ index b127d05..d8871bb 100644
 +		uint8_t c[6] = {(uint8_t)(addr >> 16), (uint8_t)(addr >> 8), (uint8_t)addr,
 +		    (uint8_t)(chunk >> 16), (uint8_t)(chunk >> 8), (uint8_t)chunk};
 +		int err = fts_write2(FTS_ECC, c, 6);
++		if (err) {
 +			printf("BERGAMOTA TOUCH: fts ecc cmd err=%d\n", err);
++			return err;
++		}
 +		fts_sleep_ms(2);
 +		uint8_t fin = 0;
 +		uint8_t fcmd = FTS_ECC_FINISH;
 +		for (unsigned i = 0; i < FTS_ECC_FINISH_TRY; ++i) {
 +			err = fts_read(&fcmd, 1, &fin, 1);
++			if (err) {
++				return err;
++			}
 +			if (fin == FTS_ECC_OK) {
 +				break;
 +			}
@@ -378,6 +448,7 @@ index b127d05..d8871bb 100644
 +		if (fin != FTS_ECC_OK) {
 +			printf("BERGAMOTA TOUCH: fts ecc finish timeout val=%#x\n", fin);
 +			return EIO;
++		}
 +		uint8_t v[2] = {0, 0};
 +		uint8_t rcmd = FTS_ECC_READ;
 +		err = fts_read(&rcmd, 1, v, 2);
@@ -390,10 +461,17 @@ index b127d05..d8871bb 100644
 +			printf("BERGAMOTA TOUCH: fts ecc mismatch addr=%#x len=%u tp=%04x host=%04x\n",
 +			    addr, chunk, tp, host);
 +			return EIO;
++		}
 +		printf("BERGAMOTA TOUCH: fts ecc ok addr=%#x len=%u tp=%04x\n", addr, chunk, tp);
 +		off += chunk;
++	}
++	return 0;
++}
++
 +/* Header at 0x100: code_len/code_len_n (complement), half_length=1 => *2. */
++static int
 +fts_pram_write_ecc(const uint8_t *buf, uint32_t len)
++{
 +	(void)len;
 +	uint32_t code_len = ((uint32_t)buf[FTS_APP_INFO_OFFSET] << 8) |
 +	    buf[FTS_APP_INFO_OFFSET + 1];
@@ -410,6 +488,7 @@ index b127d05..d8871bb 100644
 +	}
 +	return fts_ecc_check(buf, size, FTS_PRAM_SADDR);
 +}
++
 +static int
 +fts_dram_write_ecc(const uint8_t *buf, uint32_t len)
 +{
@@ -430,6 +509,9 @@ index b127d05..d8871bb 100644
 +		return EINVAL;
 +	}
 +	int err = fts_dpram_write(FTS_PRAM_SADDR, buf + pram, size, false);
++	if (err) {
++		return err;
++	}
 +	/* Vendor checks DRAM ECC with saddr 0; Android passed with it — keep. */
 +	return fts_ecc_check(buf + pram, size, FTS_PRAM_SADDR);
 +}
@@ -440,10 +522,15 @@ index b127d05..d8871bb 100644
 +	int err = fts_enter_boot();
 +	if (err) {
 +		return err;
++	}
 +	err = fts_pram_write_ecc(buf, len);
++	if (err) {
++		return err;
++	}
 +	err = fts_dram_write_ecc(buf, len);
 +	if (err) {
 +		return err;
++	}
 +	uint8_t cmd = FTS_START_APP;
 +	return fts_write2(cmd, NULL, 0);
 +}
@@ -478,6 +565,8 @@ index b127d05..d8871bb 100644
 +{
 +	return fts_read(&addr, 1, val, 1);
 +}
++
++/* focaltech_ts_fw_huaxing.bin pulled from the device (sha256 83e7fb01...). */
 +static const uint8_t fts_fw_huaxing[] = {
 +	0x00,0x30,0x46,0x70,0x46,0x70,0x46,0x70,0x46,0x70,0x46,0x70,0x46,0x70,0x46,0x70,
 +	0x24,0xd6,0x46,0x70,0x46,0x70,0x46,0x70,0x46,0x70,0x46,0x70,0x46,0x70,0x46,0x70,
@@ -11793,7 +11882,7 @@ index b127d05..d8871bb 100644
 +		return 0;
 +	}
 +	fts_active = 1;
-+	printf("BERGAMOTA TOUCH: selected FocalTech FT8756 SPI map#%u, %ux%u\n", map, FTS_X_MAX + 1, FTS_Y_MAX + 1);
++	printf("BERGAMOTA TOUCH: selected FocalTech FT8756 SPI map#%u\n", map);
 +	return 1;
 +}
 +
@@ -11802,7 +11891,7 @@ index b127d05..d8871bb 100644
 +{
 +	uint8_t buf[63];
 +	uint8_t cmd = FTS_REG_DATA;
-+	unsigned mask = 0, n, i;
++	unsigned mask = 0, i;
 +	int err;
 +
 +	if (!fts_active) {
@@ -11822,10 +11911,6 @@ index b127d05..d8871bb 100644
 +	if ((buf[0] & 0xf0u) != 0x90u) {
 +		return EIO;
 +	}
-+	n = buf[1] & 15u;
-+	if (n > FTS_TOUCH_MAX) {
-+		return EIO;
-+	}
 +	for (i = 0; i < FTS_TOUCH_MAX; ++i) {
 +		const uint8_t *p = buf + 2u + 6u * i;
 +		unsigned id = p[2] >> 4, event = p[0] >> 6;
@@ -11841,7 +11926,7 @@ index b127d05..d8871bb 100644
 +		}
 +		px = ((unsigned)(p[0] & 15u) << 8) | p[1];
 +		py = ((unsigned)(p[2] & 15u) << 8) | p[3];
-+		if (px > FTS_X_MAX || py > FTS_Y_MAX) {
++		if (px > 1079u || py > 2399u) {
 +			return EIO;
 +		}
 +		mask |= 1u << id;
