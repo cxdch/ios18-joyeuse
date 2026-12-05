@@ -1,0 +1,720 @@
+From e129b62f2307d717d4b771891020238afed63b72 Mon Sep 17 00:00:00 2001
+From: ios18-joyeuse <ios18-joyeuse@local>
+Date: Sat, 5 Dec 2026 13:39:27 +1200
+Subject: [PATCH] joyeuse: Adreno 618 (SM7125) GPU, GMU, cmd-db locator,
+ a615_zap, and IOKit chip ID
+
+---
+ bsd/dev/bergamota_a630.c             | 308 ++++++++++++++++++++-------
+ bsd/dev/bergamota_a630_pas.c         |  11 +-
+ iokit/Kernel/arm/BergamotaAdreno.cpp |  11 +-
+ 3 files changed, 244 insertions(+), 86 deletions(-)
+
+diff --git a/bsd/dev/bergamota_a630.c b/bsd/dev/bergamota_a630.c
+index a81de68..9e2ca81 100644
+--- a/bsd/dev/bergamota_a630.c
++++ b/bsd/dev/bergamota_a630.c
+@@ -120,8 +120,8 @@ void bergamota_a630_fw_put(void *buf, size_t len);
+ #define GCC_GPU_CFG_AHB_CBCR    0x71004         /* gcc-sdm845.c */
+ #define GCC_GPU_MEMNOC_GFX_CBCR 0x7100c         /* GMU "memnoc" clock, BRANCH_VOTED */
+ #define GCC_GPU_SNOC_DVM_CBCR   0x71018
+-#define GCC_DDRSS_GPU_AXI_CBCR  0x44038         /* GMU "axi" clock, BRANCH_VOTED (0x4452c on SM7150) */
+-#define GCC_GPU_GPLL0_VOTE      0x52004
++#define GCC_DDRSS_GPU_AXI_CBCR  (bergamota_board_joyeuse() ? 0x4452cu : 0x44038u) /* GMU "axi" clock, BRANCH_VOTED */
++#define GCC_GPU_GPLL0_VOTE      (bergamota_board_joyeuse() ? 0x52000u : 0x52004u)
+ #define GCC_GPU_GPLL0           (1u << 15)
+ #define GCC_GPU_GPLL0_DIV       (1u << 16)      /* parent of the 200 MHz GMU source */
+ #define CBCR_CLK_ENABLE         (1u << 0)
+@@ -168,7 +168,7 @@ enum { CC_AHB, CC_CX_GMU, CC_CXO, CC_CX_SNOC_DVM, CC_CX_APB, CC_CXO_AON, CC_GX_G
+ #define GPU_PA                  0x05000000
+ #define GPU_SIZE                0x00040000
+ #define GMU_PA                  0x0506a000
+-#define GMU_SIZE                0x00030000
++#define GMU_SIZE                (bergamota_board_joyeuse() ? 0x00031000u : 0x00030000u)
+ #define R(r)                    ((uint32_t)(r) * 4u)
+ 
+ /* GMU registers (dword indexes from the GMU base, a6xx_gmu.xml.h). */
+@@ -235,8 +235,8 @@ enum { CC_AHB, CC_CX_GMU, CC_CXO, CC_CX_SNOC_DVM, CC_CX_APB, CC_CXO_AON, CC_GX_G
+ #define RSC_CMD_OFFSET          2
+ 
+ /* GPU PDC blocks: DT kgsl_gmu_pdc_reg 0xb200000 + 0x80000 / + 0x280000 (Linux gmu_pdc, gmu_pdc_seq). */
+-#define PDC_CFG_PA              0x0b280000
+-#define PDC_SEQ_PA              0x0b480000
++#define PDC_CFG_PA              (bergamota_board_joyeuse() ? 0x0b290000u : 0x0b280000u)
++#define PDC_SEQ_PA              (bergamota_board_joyeuse() ? 0x0b490000u : 0x0b480000u)
+ #define PDC_SIZE                0x00010000
+ #define PDC_GPU_ENABLE_PDC      0x1140
+ #define PDC_GPU_SEQ_START_ADDR  0x1148
+@@ -253,6 +253,7 @@ enum { CC_AHB, CC_CX_GMU, CC_CXO, CC_CX_SNOC_DVM, CC_CX_APB, CC_CXO_AON, CC_GX_G
+ 
+ /* GPU core registers (a6xx.xml.h). */
+ #define A6XX_RBBM_VBIF_CLIENT_QOS_CNTL 0x0010
++#define A6XX_RBBM_GBIF_HALT     0x0016
+ #define A6XX_RBBM_INTERFACE_HANG_INT_CNTL 0x001f
+ #define A6XX_RBBM_INT_0_STATUS  0x0201
+ #define A6XX_RBBM_STATUS        0x0210
+@@ -295,7 +296,16 @@ enum { CC_AHB, CC_CX_GMU, CC_CXO, CC_CX_SNOC_DVM, CC_CX_APB, CC_CXO_AON, CC_GX_G
+ #define A6XX_TPL1_ADDR_MODE_CNTL 0xb601
+ #define A6XX_HLSQ_ADDR_MODE_CNTL 0xbe05
+ #define A6XX_VBIF_GATE_OFF_WRREQ_EN 0x302a
++#define A6XX_GBIF_HALT          0x3c45
+ #define A630_GMU_CHIPID         0x06030100u     /* chip id 0x06030001, minor/patch packed as the GMU wants */
++#define A618_GMU_CHIPID         0x06018000u     /* chip id 0x06010800, minor/patch packed as the GMU wants */
++
++static inline uint32_t gpu_id_val(void)      { return bergamota_board_joyeuse() ? 618u : 630u; }
++static inline uint32_t gpu_chip_id_val(void) { return bergamota_board_joyeuse() ? 0x06010800u : 0x06030001u; }
++static inline uint32_t gpu_gmu_chipid(void)  { return bergamota_board_joyeuse() ? A618_GMU_CHIPID : A630_GMU_CHIPID; }
++static inline uint32_t gpu_gmem_size(void)   { return bergamota_board_joyeuse() ? 0x80000u : 0x100000u; }
++static inline uint32_t gpu_hbb_val(void)     { return bergamota_board_joyeuse() ? 14u : 15u; }
++static inline const char *gpu_gmu_fw_name(void) { return bergamota_board_joyeuse() ? "a618_gmu.bin" : "a630_gmu.bin"; }
+ 
+ /* ------------------------------------------------------------------ */
+ /* Global state and helpers                                            */
+@@ -551,8 +561,10 @@ bergamota_a630_fw_put(void *buf, size_t len)
+ /* cmd-db (read-only): ARC level tables for the DCVS votes             */
+ /* ------------------------------------------------------------------ */
+ 
+-#define CMDDB_PA        0x85fe0000u     /* live DT reserved-memory@85fe0000 "qcom,cmd-db" */
++#define CMDDB_PA        0x85fe0000u     /* beryllium live DT reserved-memory@85fe0000 "qcom,cmd-db" */
+ #define CMDDB_SIZE      0x00020000u
++#define CMDDB_LOC_PA    0x0c3f000cu     /* joyeuse/SM7125 qcom,cmd-db@c3f000c (AOP MSG RAM {pa, size}) */
++#define CMDDB_MAX_SIZE  0x00040000u
+ #define CMDDB_MAGIC     0x0c0330dbu
+ #define CMDDB_HEADER    144u
+ #define CMDDB_ENTRY     24u
+@@ -560,6 +572,8 @@ bergamota_a630_fw_put(void *buf, size_t len)
+ #define CMDDB_SLAVE_BCM 5u
+ 
+ static vm_offset_t cmddb;
++static uint32_t cmddb_pa = CMDDB_PA;
++static uint32_t cmddb_size = CMDDB_SIZE;
+ 
+ static uint32_t
+ db_rd(uint32_t off)
+@@ -576,14 +590,31 @@ db16(uint32_t off)
+ static bool
+ db_range(uint32_t off, uint32_t size)
+ {
+-	return off <= CMDDB_SIZE && size <= CMDDB_SIZE - off;
++	return off <= cmddb_size && size <= cmddb_size - off;
+ }
+ 
+ static bool
+ cmddb_map(void)
+ {
+ 	if (!cmddb) {
+-		cmddb = ml_io_map(CMDDB_PA, CMDDB_SIZE);
++		if (bergamota_board_joyeuse()) {
++			vm_offset_t loc = ml_io_map(CMDDB_LOC_PA, 8);
++			if (!loc) {
++				printf("BERGAMOTA GPU: cmd-db locator map failed\n");
++				return false;
++			}
++			uint32_t pa = gpu_rd(loc, 0), sz = gpu_rd(loc, 4);
++			printf("BERGAMOTA GPU: cmd-db locator %#x -> pa=%#x size=%#x\n", CMDDB_LOC_PA, pa, sz);
++			if (pa < 0x80000000u || (pa & 3u) || (sz & 3u) ||
++			    sz < CMDDB_HEADER || sz > CMDDB_MAX_SIZE ||
++			    (uint64_t)pa + sz > 0x100000000ull) {
++				printf("BERGAMOTA GPU: invalid cmd-db locator\n");
++				return false;
++			}
++			cmddb_pa = pa;
++			cmddb_size = sz;
++		}
++		cmddb = ml_io_map(cmddb_pa, cmddb_size);
+ 	}
+ 	if (!cmddb) {
+ 		printf("BERGAMOTA GPU: cmd-db map failed\n");
+@@ -591,7 +622,7 @@ cmddb_map(void)
+ 	}
+ 	if (db_rd(4) != CMDDB_MAGIC || db_rd(0) != 1 || (db_rd(140) & 1u)) {
+ 		printf("BERGAMOTA GPU: cmd-db at %#x: version %#x magic %#x flags %#x not usable\n",
+-		    CMDDB_PA, db_rd(0), db_rd(4), db_rd(140));
++		    cmddb_pa, db_rd(0), db_rd(4), db_rd(140));
+ 		return false;
+ 	}
+ 	return true;
+@@ -1185,7 +1216,8 @@ gpu_gmu_rpmh_ucode(void)
+ {
+ 	static const uint32_t rsc_seq[] = { 0xa7a506a0, 0xa1e6a6e7, 0xa2e081e1, 0xe9a982e2, 0x0020e8a8 };
+ 	static const uint32_t pdc_seq[] = { 0xfebea1e1, 0xa5a4a3a2, 0x8382a6e0, 0xbce3e284, 0x002081fc };
+-	uint32_t mx = 0x30010, cx = 0x30000, gfx = 0x30080, a;
++	uint32_t gfx_def = bergamota_board_joyeuse() ? 0x30090u : 0x30080u;
++	uint32_t mx = 0x30010, cx = 0x30000, gfx = gfx_def, a;
+ 	uint16_t lv[16];
+ 	unsigned n;
+ 	vm_offset_t cfg = ml_io_map(PDC_CFG_PA, PDC_SIZE), seq = ml_io_map(PDC_SEQ_PA, PDC_SIZE);
+@@ -1195,7 +1227,7 @@ gpu_gmu_rpmh_ucode(void)
+ 		return false;
+ 	}
+ 	const struct { const char *name; uint32_t *addr; uint32_t linux_addr; } arcs[] = {
+-		{ "mx.lvl", &mx, 0x30010 }, { "cx.lvl", &cx, 0x30000 }, { "gfx.lvl", &gfx, 0x30080 },
++		{ "mx.lvl", &mx, 0x30010 }, { "cx.lvl", &cx, 0x30000 }, { "gfx.lvl", &gfx, gfx_def },
+ 	};
+ 	for (unsigned i = 0; i < 3; i++) {
+ 		if (cmddb_lookup(arcs[i].name, &a, lv, 16, &n) == (int)CMDDB_SLAVE_ARC) {
+@@ -1230,7 +1262,7 @@ gpu_gmu_rpmh_ucode(void)
+ 	gpu_wr(cfg, R(PDC_GPU_TCS3_CMD_WAIT_FOR_CMPL_BANK), 0);
+ 	gpu_wr(cfg, R(PDC_GPU_TCS3_CONTROL), 0);
+ 	pdc_tcs_cmd(cfg, PDC_GPU_TCS3_CMD0_MSGID, 0, mx, 2);
+-	pdc_tcs_cmd(cfg, PDC_GPU_TCS3_CMD0_MSGID, 1, cx, 3);    /* 2 on a618/a619/a650 */
++	pdc_tcs_cmd(cfg, PDC_GPU_TCS3_CMD0_MSGID, 1, cx, bergamota_board_joyeuse() ? 2u : 3u);    /* 2 on a618/a619/a650 */
+ 	pdc_tcs_cmd(cfg, PDC_GPU_TCS3_CMD0_MSGID, 2, gfx, 3);
+ 	gpu_wr(cfg, R(PDC_GPU_SEQ_START_ADDR), 0);
+ 	gpu_wr(cfg, R(PDC_GPU_ENABLE_PDC), PDC_ENABLE_REG_VALUE);
+@@ -1402,7 +1434,7 @@ gpu_gmu_boot(const uint32_t *fw, size_t size, bool hold)
+ 	gpu_wr(gmu, GMU_HFI_QTBL_INFO, 1);
+ 	gpu_wr(gmu, GMU_AHB_FENCE_RANGE_0, GMU_FENCE_RANGE0);
+ 	gpu_wr(gmu, GMU_CM3_CFG, 0x4052);                       /* reset value, no NMI */
+-	gpu_wr(gmu, GMU_HFI_SFR_ADDR, A630_GMU_CHIPID);
++	gpu_wr(gmu, GMU_HFI_SFR_ADDR, gpu_gmu_chipid());
+ 	gpu_wr(gmu, GMU_PWR_COL_CP_MSG, GMU_VA_LOG | 0);        /* log: one 4 KiB unit */
+ 	/* a6xx_gmu_power_config, idle level ACTIVE: caches off, RPMh client on. */
+ 	gpu_wr(gmu, GMU_SYS_BUS_CONFIG, 1);
+@@ -1588,19 +1620,58 @@ static const struct {
+ 	{ 0, 0 }, { 257, 64 }, { 342, 128 }, { 414, 192 }, { 520, 256 }, { 596, 320 }, { 675, 384 }, { 710, 416 },
+ 	{ 800, 416 }, { 835, 416 },
+ };
++/* SM7125 / Adreno 618 levels from miatoll.dts qcom,gpu-pwrlevels-0 & sc7180.dtsi gpu_opp_table. */
++static const struct {
++	uint16_t mhz, vlvl;
++} gpu_levels_a618[] = {
++	{ 0, 0 }, { 267, 64 }, { 355, 128 }, { 430, 192 }, { 565, 256 }, { 650, 320 }, { 800, 384 }, { 825, 416 },
++};
+ #define GPU_NLEVELS (sizeof(gpu_levels) / sizeof(gpu_levels[0]))
++#define GPU_NLEVELS_A618 (sizeof(gpu_levels_a618) / sizeof(gpu_levels_a618[0]))
++#define GPU_STOCK_MAX_A618 6u           /* 800 MHz (TURBO), supported across SM7125 speed bins; L7 = 825 MHz (TURBO_L1) */
+ 
+-/* Highest level the governor and the boosts may use: bergamotagpumax, and 710 MHz unless Extreme Performance Mode is on. */
+-static unsigned
+-gpu_cap(void)
++static inline unsigned
++gpu_nlevels(void)
++{
++	return bergamota_board_joyeuse() ? (unsigned)GPU_NLEVELS_A618 : (unsigned)GPU_NLEVELS;
++}
++
++static inline uint16_t
++gpu_level_mhz(unsigned i)
++{
++	if (bergamota_board_joyeuse()) {
++		return i < GPU_NLEVELS_A618 ? gpu_levels_a618[i].mhz : gpu_levels_a618[GPU_NLEVELS_A618 - 1].mhz;
++	}
++	return i < GPU_NLEVELS ? gpu_levels[i].mhz : gpu_levels[GPU_NLEVELS - 1].mhz;
++}
++
++static inline uint16_t
++gpu_level_vlvl(unsigned i)
++{
++	if (bergamota_board_joyeuse()) {
++		return i < GPU_NLEVELS_A618 ? gpu_levels_a618[i].vlvl : gpu_levels_a618[GPU_NLEVELS_A618 - 1].vlvl;
++	}
++	return i < GPU_NLEVELS ? gpu_levels[i].vlvl : gpu_levels[GPU_NLEVELS - 1].vlvl;
++}
++
++static inline unsigned
++gpu_stock_max(void)
+ {
+-	return a630_extreme ? a630_level_max : MIN(a630_level_max, (unsigned)GPU_STOCK_MAX);
++	return bergamota_board_joyeuse() ? GPU_STOCK_MAX_A618 : (unsigned)GPU_STOCK_MAX;
+ }
+ 
+ static uint32_t gx_votes[MAX_GX_LEVELS], cx_votes[MAX_CX_LEVELS];
+ static uint32_t gx_khz[MAX_GX_LEVELS], cx_khz[MAX_CX_LEVELS];
+ static unsigned gx_levels;
+ 
++/* Highest level the governor and the boosts may use: bergamotagpumax, and stock top unless Extreme Performance Mode is on. */
++static unsigned
++gpu_cap(void)
++{
++	unsigned max_lvl = gx_levels > 1 ? MIN(a630_level_max, gx_levels - 1) : a630_level_max;
++	return a630_extreme ? max_lvl : MIN(max_lvl, gpu_stock_max());
++}
++
+ /* setup_volt_dependency_tbl: first primary ARC index covering the level, first secondary at or above it. */
+ static bool
+ arc_vote_tbl(const char *what, const uint16_t *pri, unsigned npri, const uint16_t *sec, unsigned nsec,
+@@ -1644,24 +1715,41 @@ gpu_dcvs_votes(void)
+ 		    arcs[a], addr[a], num[a], lvl[a][0], lvl[a][1], lvl[a][2], lvl[a][3], lvl[a][4], lvl[a][5],
+ 		    lvl[a][6], lvl[a][7], lvl[a][8], lvl[a][9]);
+ 	}
+-	for (unsigned i = 0; i < GPU_NLEVELS; i++) {
+-		gx_vl[i] = gpu_levels[i].vlvl;
+-		gx_khz[i] = gpu_levels[i].mhz * 1000u;
++	unsigned nlv = gpu_nlevels();
++	unsigned max_arc = num[0] ? lvl[0][num[0] - 1] : 0;
++	unsigned use_nlv = 0;
++	for (unsigned i = 0; i < nlv; i++) {
++		uint16_t vl = gpu_level_vlvl(i);
++		if (bergamota_board_joyeuse() && i > 1 && vl > max_arc) {
++			printf("BERGAMOTA GPU: GX level %u (%u MHz) VLVL %u exceeds cmd-db max %u; capping at %u levels\n",
++			    i, gpu_level_mhz(i), vl, max_arc, use_nlv);
++			break;
++		}
++		gx_vl[use_nlv] = vl;
++		gx_khz[use_nlv] = (uint32_t)gpu_level_mhz(i) * 1000u;
++		use_nlv++;
+ 	}
+ 	cx_khz[0] = 0;
+ 	cx_khz[1] = 200000;
+-	if (!arc_vote_tbl("GX", lvl[0], num[0], lvl[1], num[1], gx_vl, GPU_NLEVELS, gx_votes) ||
++	if (use_nlv < 2 ||
++	    !arc_vote_tbl("GX", lvl[0], num[0], lvl[1], num[1], gx_vl, use_nlv, gx_votes) ||
+ 	    !arc_vote_tbl("CX", lvl[2], num[2], lvl[1], num[1], cx_vl, 2, cx_votes)) {
+ 		return false;
+ 	}
+-	for (unsigned i = 0; i < GPU_NLEVELS; i++) {
++	for (unsigned i = 0; i < use_nlv; i++) {
+ 		printf("BERGAMOTA GPU: GX level %u: %u MHz VLVL %u -> vote 0x%08x (gfx %u, mx %u)\n", i,
+-		    gpu_levels[i].mhz, gx_vl[i], gx_votes[i], gx_votes[i] & 0xff, (gx_votes[i] >> 8) & 0xff);
++		    gx_khz[i] / 1000u, gx_vl[i], gx_votes[i], gx_votes[i] & 0xff, (gx_votes[i] >> 8) & 0xff);
+ 	}
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		printf("BERGAMOTA GPU: CX level %u: %u MHz VLVL %u -> vote 0x%08x\n", i, cx_khz[i] / 1000, cx_vl[i], cx_votes[i]);
+ 	}
+-	gx_levels = GPU_NLEVELS;
++	gx_levels = use_nlv;
++	if (a630_level_max >= gx_levels) {
++		a630_level_max = gx_levels - 1;
++	}
++	if (a630_level >= gx_levels) {
++		a630_level = gx_levels - 1;
++	}
+ 	return true;
+ }
+ 
+@@ -1675,11 +1763,12 @@ gpu_dcvs_votes(void)
+ static void
+ gpu_bw_table(uint32_t *m)
+ {
+-	/* Linux a630 constants (a Pixel-3-era cmd-db). On this phone cmd-db says SH0 0x5003c, SH2 0x50034, CN0 0x500a8, so
+-	 * 0x5005c/0x50034/0x5007c/0x5004c would name other BCMs (0x50034 is SH2 here). */
+-	uint32_t ddr_addrs[3] = { 0x50000, 0x5005c, 0x5000c };
+-	uint32_t cnoc_addrs[3] = { 0x50034, 0x5007c, 0x5004c };
+-	unsigned ncnoc = 3;
++	/* Linux a630 constants (a Pixel-3-era cmd-db) vs Linux a618_build_bw_table (MC0/SH0/ACV + 1 CNOC, ddr_wait 0x01). */
++	bool a618 = bergamota_board_joyeuse();
++	uint32_t ddr_addrs[3] = { 0x50000, a618 ? 0x5003cu : 0x5005cu, 0x5000c };
++	uint32_t cnoc_addrs[3] = { a618 ? 0x5007cu : 0x50034u, 0x5007c, 0x5004c };
++	unsigned ncnoc = a618 ? 1u : 3u;
++	bool from_db = false;
+ 
+ 	if (!a630_bw_linux) {
+ 		uint32_t sh0 = 0, mc0 = 0, acv = 0, cn0 = 0;
+@@ -1687,22 +1776,23 @@ gpu_bw_table(uint32_t *m)
+ 		    cmddb_lookup("MC0", &mc0, NULL, 0, NULL) == (int)CMDDB_SLAVE_BCM &&
+ 		    cmddb_lookup("ACV", &acv, NULL, 0, NULL) == (int)CMDDB_SLAVE_BCM &&
+ 		    cmddb_lookup("CN0", &cn0, NULL, 0, NULL) == (int)CMDDB_SLAVE_BCM) {
+-			ddr_addrs[0] = sh0;
+-			ddr_addrs[1] = mc0;
++			ddr_addrs[0] = a618 ? mc0 : sh0;
++			ddr_addrs[1] = a618 ? sh0 : mc0;
+ 			ddr_addrs[2] = acv;
+ 			cnoc_addrs[0] = cn0;
+ 			ncnoc = 1;
++			from_db = true;
+ 		}
+ 	}
+ 	printf("BERGAMOTA GPU: BW table BCMs: ddr %#x %#x %#x, cnoc %u x %#x%s\n", ddr_addrs[0], ddr_addrs[1], ddr_addrs[2], ncnoc,
+-	    cnoc_addrs[0], ncnoc == 3 ? " (Linux constants)" : " (cmd-db SH0, MC0, ACV, CN0)");
++	    cnoc_addrs[0], from_db ? " (cmd-db MC0/SH0/ACV/CN0)" : (a618 ? " (Linux a618 constants)" : " (Linux a630 constants)"));
+ 	bzero(m, 4 * BW_TBL_DW);
+ 	m[0] = MSG_HDR(H2F_MSG_BW_VOTE_TBL, BW_TBL_DW, 0);
+ 	m[1] = 1;               /* bw_level_num */
+ 	m[2] = ncnoc;           /* cnoc_cmds_num */
+ 	m[3] = 3;               /* ddr_cmds_num */
+ 	m[4] = ncnoc == 3 ? 0x05 : 0x01;        /* cnoc_wait_bitmask */
+-	m[5] = 0x07;            /* ddr_wait_bitmask */
++	m[5] = a618 ? 0x01u : 0x07u;            /* ddr_wait_bitmask */
+ 	for (unsigned i = 0; i < 3; i++) {
+ 		m[24 + i] = ddr_addrs[i];
+ 		m[32 + i] = 0x40000000;                         /* ddr_cmds_data[0][i]: commit, vote 0 */
+@@ -2274,22 +2364,50 @@ static const struct {
+ 	{ 0x0011a, 0x00000555 },	/* RBBM_CLOCK_HYST_GMU_GX */
+ };
+ 
++/* a615/a618 hardware clock gating (Linux a6xx_catalog.c a615_hwcg: 63 writes: SP0, TP0-1, UCHE, RB0, CCU0-3, RAC, GMU_GX) */
++static const struct {
++	uint16_t reg;
++	uint32_t val;
++} a615_hwcg_tbl[] = {
++	{ 0x000b0, 0x02222222 }, { 0x000b4, 0x02222220 }, { 0x000b8, 0x00000080 }, { 0x000bc, 0x0000f3cf },
++	{ 0x000c0, 0x02222222 }, { 0x000c1, 0x02222222 }, { 0x000c4, 0x22222222 }, { 0x000c5, 0x22222222 },
++	{ 0x000c8, 0x22222222 }, { 0x000c9, 0x22222222 }, { 0x000cc, 0x00022222 }, { 0x000cd, 0x00022222 },
++	{ 0x000e0, 0x77777777 }, { 0x000e1, 0x77777777 }, { 0x000e4, 0x77777777 }, { 0x000e5, 0x77777777 },
++	{ 0x000e8, 0x77777777 }, { 0x000e9, 0x77777777 }, { 0x000ec, 0x00077777 }, { 0x000ed, 0x00077777 },
++	{ 0x000d0, 0x11111111 }, { 0x000d1, 0x11111111 }, { 0x000d4, 0x11111111 }, { 0x000d5, 0x11111111 },
++	{ 0x000d8, 0x11111111 }, { 0x000d9, 0x11111111 }, { 0x000dc, 0x00011111 }, { 0x000dd, 0x00011111 },
++	{ 0x0010b, 0x22222222 }, { 0x0010c, 0x22222222 }, { 0x0010d, 0x22222222 }, { 0x0010e, 0x00222222 },
++	{ 0x00110, 0x00000004 }, { 0x0010f, 0x00000002 },
++	{ 0x000f0, 0x22222222 }, { 0x000f4, 0x00002222 },
++	{ 0x000f8, 0x00002020 }, { 0x000f9, 0x00002220 }, { 0x000fa, 0x00002220 }, { 0x000fb, 0x00002220 },
++	{ 0x00100, 0x00040f00 }, { 0x00101, 0x00040f00 }, { 0x00102, 0x00040f00 }, { 0x00103, 0x00040f00 },
++	{ 0x00104, 0x05022022 }, { 0x00105, 0x00005555 }, { 0x00106, 0x00000011 }, { 0x00107, 0x00445044 },
++	{ 0x00108, 0x04222222 }, { 0x00114, 0x00222222 }, { 0x00111, 0x00002222 }, { 0x0010a, 0x00000000 },
++	{ 0x00116, 0x04104004 }, { 0x00113, 0x00000000 }, { 0x0011c, 0x00000000 }, { 0x00109, 0x00004000 },
++	{ 0x00115, 0x00000200 }, { 0x00112, 0x00002222 }, { 0x00117, 0x00000002 }, { 0x0011b, 0x00002222 },
++	{ 0x00118, 0x00000222 }, { 0x00119, 0x00000111 }, { 0x0011a, 0x00000555 },
++};
++
+ static void
+ gpu_hwcg(void)
+ {
+ 	uint32_t sp = gpu_rd(gmu, GMU_GX_SPTPRAC_CLOCK_CONTROL);
++	bool a618 = bergamota_board_joyeuse();
++	unsigned n = a618 ? (unsigned)(sizeof(a615_hwcg_tbl) / sizeof(a615_hwcg_tbl[0])) :
++	    (unsigned)(sizeof(a630_hwcg_tbl) / sizeof(a630_hwcg_tbl[0]));
+ 
+ 	gpu_wr(gmu, GMU_GX_SPTPRAC_CLOCK_CONTROL, sp & ~1u);    /* SP clock off while the gating tables are written */
+-	for (unsigned i = 0; i < sizeof(a630_hwcg_tbl) / sizeof(a630_hwcg_tbl[0]); i++) {
+-		gpu_w(a630_hwcg_tbl[i].reg, a630_hwcg_tbl[i].val);
++	for (unsigned i = 0; i < n; i++) {
++		gpu_w(a618 ? a615_hwcg_tbl[i].reg : a630_hwcg_tbl[i].reg,
++		    a618 ? a615_hwcg_tbl[i].val : a630_hwcg_tbl[i].val);
+ 	}
+ 	gpu_wr(gmu, GMU_GX_SPTPRAC_CLOCK_CONTROL, sp | 1u);
+-	gpu_w(0x00ae, 0x8aa8aa02);                              /* RBBM_CLOCK_CNTL, a630 */
+-	gpu_wr(gmu, R(0x9309), 0x00020202);                     /* GPU_GMU_AO_GMU_CGC_MODE_CNTL */
+-	gpu_wr(gmu, R(0x930a), 0x00010111);                     /* ..._DELAY_CNTL */
+-	gpu_wr(gmu, R(0x930b), 0x00005555);                     /* ..._HYST_CNTL */
++	gpu_w(0x00ae, a618 ? 0x8aa8aa82u : 0x8aa8aa02u);        /* RBBM_CLOCK_CNTL */
++	gpu_wr(gmu, R(0x9309), a618 ? 0x00000222u : 0x00020202u); /* GPU_GMU_AO_GMU_CGC_MODE_CNTL */
++	gpu_wr(gmu, R(0x930a), a618 ? 0x00000111u : 0x00010111u); /* ..._DELAY_CNTL */
++	gpu_wr(gmu, R(0x930b), a618 ? 0x00000555u : 0x00005555u); /* ..._HYST_CNTL */
+ 	printf("BERGAMOTA GPU: hardware clock gating on (%u writes), RBBM_CLOCK_CNTL %#x\n",
+-	    (unsigned)(sizeof(a630_hwcg_tbl) / sizeof(a630_hwcg_tbl[0])), gpu_r(0x00ae));
++	    n, gpu_r(0x00ae));
+ }
+ 
+ /*
+@@ -2304,7 +2422,7 @@ gpu_hwcg(void)
+  * the kernel only activates), then tell the GPU its SCIDs in CX_MISC SYSTEM_CACHE_CNTL_1 (0x509e000 + 8) and set
+  * "allocate on read miss, not on write miss" in SYSTEM_CACHE_CNTL_0 (+4). CX is on whenever this runs.
+  */
+-#define LLCC_BCAST_PA   0x1300000u
++#define LLCC_BCAST_PA   (bergamota_board_joyeuse() ? 0x9600000u : 0x1300000u)
+ #define LLCC_BCAST_SIZE 0x50000u
+ #define GPU_CX_MISC_PA  0x509e000u
+ static bool
+@@ -2381,14 +2499,23 @@ gpu_cp_hw_init(void)
+ 	for (unsigned i = 0; i < sizeof(addr_mode) / sizeof(addr_mode[0]); i++) {
+ 		gpu_w(addr_mode[i], 1);                 /* 64 bit addressing for all blocks */
+ 	}
++	if (bergamota_board_joyeuse()) {
++		/* Adreno 618 has GBIF (a6xx_has_gbif == true): clear any residual halt before bus traffic. */
++		gpu_w(A6XX_GBIF_HALT, 0);
++		(void)gpu_r(A6XX_GBIF_HALT);
++		gpu_w(A6XX_RBBM_GBIF_HALT, 0);
++		(void)gpu_r(A6XX_RBBM_GBIF_HALT);
++	}
+ 	gpu_w(A6XX_RBBM_VBIF_CLIENT_QOS_CNTL, 3);
+-	gpu_w(A6XX_VBIF_GATE_OFF_WRREQ_EN, 9);          /* a630 only */
++	if (!bergamota_board_joyeuse()) {
++		gpu_w(A6XX_VBIF_GATE_OFF_WRREQ_EN, 9);          /* a630 only (VBIF) */
++	}
+ 	gpu_w(A6XX_RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffffu);
+ 	gpu_w64(A6XX_UCHE_WRITE_RANGE_MAX, 0x0001ffffffffffc0ull);
+ 	gpu_w64(A6XX_UCHE_TRAP_BASE, 0x0001fffffffff000ull);
+ 	gpu_w64(A6XX_UCHE_WRITE_THRU_BASE, 0x0001fffffffff000ull);
+ 	gpu_w64(A6XX_UCHE_GMEM_RANGE_MIN, 0x100000);
+-	gpu_w64(A6XX_UCHE_GMEM_RANGE_MAX, 0x100000 + 0x100000 - 1);
++	gpu_w64(A6XX_UCHE_GMEM_RANGE_MAX, 0x100000ull + gpu_gmem_size() - 1);
+ 	gpu_w(A6XX_UCHE_FILTER_CNTL, 0x804);
+ 	gpu_w(A6XX_UCHE_CACHE_WAYS, 0x4);
+ 	gpu_w(A6XX_CP_ROQ_THRESHOLDS_2, 0x010000c0);
+@@ -2405,11 +2532,12 @@ gpu_cp_hw_init(void)
+ 		gpu_llcc_apply();
+ 	}
+ 	if (a630_ubwc) {
+-		/* UBWC 2.0, highest bank bit 15 (field 2), no level-2 swizzle disable, macrotile 4 channels (Linux a6xx_set_ubwc_config) */
+-		gpu_w(0x8e08, 0x4);             /* RB_NC_MODE_CNTL */
+-		gpu_w(0xb604, 0x4);             /* TPL1_NC_MODE_CNTL */
+-		gpu_w(0xae02, 0x4);             /* SP_NC_MODE_CNTL */
+-		gpu_w(0x0e01, 0x00400000);      /* UCHE_MODE_CNTL */
++		/* UBWC 2.0: hbb 15 (hbb_lo=2) on a630, hbb 14 (hbb_lo=1) on a618 (miatoll.dts highest-bank-bit=14). */
++		uint32_t hbb_lo = (gpu_hbb_val() - 13u) & 3u;
++		gpu_w(0x8e08, hbb_lo << 1);     /* RB_NC_MODE_CNTL */
++		gpu_w(0xb604, hbb_lo << 1);     /* TPL1_NC_MODE_CNTL */
++		gpu_w(0xae02, hbb_lo << 1);     /* SP_NC_MODE_CNTL */
++		gpu_w(0x0e01, hbb_lo << 21);    /* UCHE_MODE_CNTL */
+ 		gpu_w(0x0534, 0);               /* RBBM_NC_MODE_CNTL */
+ 	}
+ 	/* Ring and SQE; RBBM_INT_0_MASK stays 0: completion is polled. */
+@@ -2865,10 +2993,10 @@ bergamota_gpu_param(uint32_t which, uint64_t *value)
+ 		return false;
+ 	}
+ 	switch (which) {
+-	case 1:  *value = 630; return true;                     /* GPU_ID */
+-	case 2:  *value = 0x100000; return true;                /* GMEM_SIZE */
+-	case 3:  *value = 0x06030001; return true;              /* CHIP_ID */
+-	case 4:  *value = (uint64_t)gpu_levels[a630_level_max].mhz * 1000000ull; return true;   /* MAX_FREQ (bergamotagpumax cap) */
++	case 1:  *value = gpu_id_val(); return true;            /* GPU_ID */
++	case 2:  *value = gpu_gmem_size(); return true;         /* GMEM_SIZE */
++	case 3:  *value = gpu_chip_id_val(); return true;       /* CHIP_ID */
++	case 4:  *value = (uint64_t)gpu_level_mhz(a630_level_max) * 1000000ull; return true;    /* MAX_FREQ (bergamotagpumax cap) */
+ 	case 5:  /* TIMESTAMP: the GMU always-on counter (19.2 MHz), what Linux a6xx_get_timestamp reads; the CP's own
+ 	          * copy read over AHB did not advance on hardware (docs/GPU_KERNEL.md) */
+ 		*value = (uint64_t)gpu_rd(gmu, GMU_AO_COUNTER_L) | ((uint64_t)gpu_rd(gmu, GMU_AO_COUNTER_H) << 32);
+@@ -2878,7 +3006,7 @@ bergamota_gpu_param(uint32_t which, uint64_t *value)
+ 	case 8:  *value = 0; return true;                       /* PP_PGTABLE */
+ 	case 9:  *value = a630_dev.hangs; return true;          /* FAULTS */
+ 	case 10: *value = a630_suspends; return true;           /* SUSPENDS */
+-	case 16: *value = 15; return true;                      /* HIGHEST_BANK_BIT (SDM845: UBWC 2.0, hbb 15) */
++	case 16: *value = gpu_hbb_val(); return true;           /* HIGHEST_BANK_BIT (15 a630, 14 a618) */
+ 	case 18: *value = 6; return true;                       /* UBWC_SWIZZLE (Linux qcom_ubwc_config sdm845: 0x6) */
+ 	case 19: *value = 0; return true;                       /* MACROTILE_MODE (4 channels) */
+ 	case 14: *value = GVM_BASE; return true;                /* VA_START */
+@@ -3579,7 +3707,7 @@ gpu_set_level(unsigned lvl)
+ 		a630_level_sets++;
+ 		dcvs_log_n++;
+ 		if (dcvs_log_t == 0 || ns_since(dcvs_log_t) >= NSEC_PER_SEC) {  /* one line per second at most */
+-			printf("BERGAMOTA GPU: GX level %u (%u MHz) via DCVS OOB (%u change%s since the last line)\n", lvl, gpu_levels[lvl].mhz,
++			printf("BERGAMOTA GPU: GX level %u (%u MHz) via DCVS OOB (%u change%s since the last line)\n", lvl, gpu_level_mhz(lvl),
+ 			    dcvs_log_n, dcvs_log_n == 1 ? "" : "s");
+ 			dcvs_log_t = mach_absolute_time();
+ 			dcvs_log_n = 0;
+@@ -3611,7 +3739,7 @@ gpu_hfi_start_dcvs(bool gx_on)
+ 	return true;
+ }
+ 
+-static uint64_t gov_win_ns, gov_win_busy_ns, gov_busy_pct, res_ns[GPU_NLEVELS];
++static uint64_t gov_win_ns, gov_win_busy_ns, gov_busy_pct, res_ns[MAX_GX_LEVELS];
+ static unsigned gov_low_windows, gov_prev_submits, gov_rate;
+ 
+ /*
+@@ -3774,18 +3902,19 @@ bergamota_gpu_sysctl SYSCTL_HANDLER_ARGS
+ 	if (a630_dev.ready) {
+ 		now_in = 0;
+ 	}
+-	for (unsigned i = 0; i < GPU_NLEVELS; i++) {
++	unsigned nlv = gpu_nlevels();
++	for (unsigned i = 0; i < nlv; i++) {
+ 		tot += res_ns[i];
+ 	}
+ 	n = snprintf(buf, sizeof(buf),
+ 	    "state=%s level=%u mhz=%u max_level=%u extreme=%u freq=%s busy_pct=%llu clients=%u pids=%s submitted=%u completed=%u "
+ 	    "suspends=%u resumes=%u recoveries=%u hangs=%u idle_ms=%u hwcg=%u boost_level=%u boosted=%u submits_100ms=%u dcvs_sets=%u dcvs_errors=%u input_level=%u input_ms=%u input_boosts=%u input_boosted=%u input_votes=%u gvm_tables=%u/%u gvm_free_ranges=%u total_ms=%llu res_ms=",
+-	    state, lvl, lvl ? gpu_levels[lvl].mhz : 0, gpu_cap(), a630_extreme, a630_gov ? "gov" : "fixed", gov_busy_pct, clients, pids,
++	    state, lvl, lvl ? gpu_level_mhz(lvl) : 0, gpu_cap(), a630_extreme, a630_gov ? "gov" : "fixed", gov_busy_pct, clients, pids,
+ 	    a630_dev.seqno, a630_dev.ready && cp_memory ? *(volatile uint32_t *)(cp_memory + SCRATCH_OFF + SCRATCH_FENCE) : 0,
+ 	    a630_suspends, a630_resumes, a630_recoveries, a630_dev.hangs, a630_idle_ms, a630_hwcg, a630_boost_level, (unsigned)(a630_boost_level && mach_absolute_time() < gov_boost_until), gov_rate, a630_level_sets, a630_dcvs_errors,
+ 	    a630_input_level, a630_input_ms, a630_input_events, (unsigned)(a630_input_level && mach_absolute_time() < a630_input_until), a630_input_votes, ptp_used, (unsigned)PTP_PAGES, gvm_nfree, tot / NSEC_PER_MSEC);
+ 	(void)now_in;
+-	for (unsigned i = 0; i < GPU_NLEVELS && n > 0 && (size_t)n < sizeof(buf); i++) {
++	for (unsigned i = 0; i < nlv && n > 0 && (size_t)n < sizeof(buf); i++) {
+ 		if (i) {
+ 			n += snprintf(buf + n, sizeof(buf) - n, ",L%u:%llu", i, res_ns[i] / NSEC_PER_MSEC);
+ 		} else {
+@@ -3840,7 +3969,7 @@ bergamota_gpu_extreme_sysctl SYSCTL_HANDLER_ARGS
+ 	}
+ 	bergamota_gpu_unlock();
+ 	printf("BERGAMOTA GPU: Extreme Performance Mode %s (top level %u, %u MHz)\n", v ? "on" : "off", gpu_cap(),
+-	    gpu_levels[gpu_cap()].mhz);
++	    gpu_level_mhz(gpu_cap()));
+ 	return 0;
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, bergamota_gpu_extreme, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, bergamota_gpu_extreme_sysctl, "I",
+@@ -3883,7 +4012,7 @@ bergamota_gpu_hud_state(unsigned *mhz, unsigned *level, unsigned *busy_pct, int
+ {
+ 	unsigned lvl = a630_awake ? a630_level : 0;
+ 
+-	*mhz = lvl ? gpu_levels[lvl].mhz : 0;
++	*mhz = lvl ? gpu_level_mhz(lvl) : 0;
+ 	*level = lvl;
+ 	*busy_pct = (unsigned)gov_busy_pct;
+ 	*gov = a630_gov != 0;
+@@ -3906,7 +4035,7 @@ a630_pm_thread(void *arg, wait_result_t wr)
+ 		absolutetime_to_nanoseconds(now - last, &dt);
+ 		last = now;
+ 		if (a630_dev.ready && !a630_dev.lost) {
+-			res_ns[a630_awake ? MIN(a630_level, (unsigned)GPU_NLEVELS - 1) : 0] += dt;
++			res_ns[a630_awake ? MIN(a630_level, gpu_nlevels() - 1) : 0] += dt;
+ 			gpu_input_tick(now);                            /* before the governor: its floor includes the input floor */
+ 			if (a630_awake) {
+ 				gpu_gov_tick(dt);                       /* measures always, acts only with bergamotagpufreq=gov */
+@@ -3922,21 +4051,35 @@ a630_pm_thread(void *arg, wait_result_t wr)
+ 		}
+ 		if (a630_dev.ready && (a630_gov || a630_idle_ms) && ns_since(summary) >= 30 * NSEC_PER_SEC) {
+ 			uint64_t tot = 1;
+-			for (unsigned i = 0; i < GPU_NLEVELS; i++) {
++			unsigned nlv = gpu_nlevels();
++			for (unsigned i = 0; i < nlv; i++) {
+ 				tot += res_ns[i];
+ 			}
+ 			summary = now;
+-			printf("BERGAMOTA GPU: pm: %s level %u busy %llu%% (%u submits/100ms) | time in level (%%): slumber %llu, 257 %llu, 342 %llu, 414 %llu, 520 %llu, 596 %llu, 675 %llu, 710 %llu, 800 %llu, 835 %llu | suspends %u resumes %u recoveries %u submits %u\n",
+-			    a630_awake ? "on" : "slumber", a630_level, gov_busy_pct, gov_rate, res_ns[0] * 100 / tot, res_ns[1] * 100 / tot, res_ns[2] * 100 / tot,
+-			    res_ns[3] * 100 / tot, res_ns[4] * 100 / tot, res_ns[5] * 100 / tot, res_ns[6] * 100 / tot, res_ns[7] * 100 / tot,
+-			    res_ns[8] * 100 / tot, res_ns[9] * 100 / tot, a630_suspends, a630_resumes, a630_recoveries, a630_dev.submissions);
++			if (bergamota_board_joyeuse()) {
++				printf("BERGAMOTA GPU: pm: %s level %u busy %llu%% (%u submits/100ms) | time in level (%%): slumber %llu, 267 %llu, 355 %llu, 430 %llu, 565 %llu, 650 %llu, 800 %llu, 825 %llu | suspends %u resumes %u recoveries %u submits %u\n",
++				    a630_awake ? "on" : "slumber", a630_level, gov_busy_pct, gov_rate, res_ns[0] * 100 / tot, res_ns[1] * 100 / tot, res_ns[2] * 100 / tot,
++				    res_ns[3] * 100 / tot, res_ns[4] * 100 / tot, res_ns[5] * 100 / tot, res_ns[6] * 100 / tot, res_ns[7] * 100 / tot,
++				    a630_suspends, a630_resumes, a630_recoveries, a630_dev.submissions);
++			} else {
++				printf("BERGAMOTA GPU: pm: %s level %u busy %llu%% (%u submits/100ms) | time in level (%%): slumber %llu, 257 %llu, 342 %llu, 414 %llu, 520 %llu, 596 %llu, 675 %llu, 710 %llu, 800 %llu, 835 %llu | suspends %u resumes %u recoveries %u submits %u\n",
++				    a630_awake ? "on" : "slumber", a630_level, gov_busy_pct, gov_rate, res_ns[0] * 100 / tot, res_ns[1] * 100 / tot, res_ns[2] * 100 / tot,
++				    res_ns[3] * 100 / tot, res_ns[4] * 100 / tot, res_ns[5] * 100 / tot, res_ns[6] * 100 / tot, res_ns[7] * 100 / tot,
++				    res_ns[8] * 100 / tot, res_ns[9] * 100 / tot, a630_suspends, a630_resumes, a630_recoveries, a630_dev.submissions);
++			}
+ 		}
+ 		if (a630_hb_s && gcc && ns_since(hb) >= (uint64_t)a630_hb_s * NSEC_PER_SEC) {
+ 			hb = now;
+-			printf("BERGAMOTA GPU: hb: %s level %u | GCC usb30 gdscr %#x master %#x sleep %#x utmi %#x cfg-noc %#x aggre %#x ahb2phy %#x clkref %#x gpll0-vote %#x memnoc_gfx %#x ddrss_gpu_axi %#x\n",
+-			    a630_awake ? "on" : "slumber", a630_level, gpu_rd(gcc, 0x0f004), gpu_rd(gcc, 0x0f010), gpu_rd(gcc, 0x0f014),
+-			    gpu_rd(gcc, 0x0f018), gpu_rd(gcc, 0x0502c), gpu_rd(gcc, 0x8201c), gpu_rd(gcc, 0x6a004), gpu_rd(gcc, 0x8c010),
+-			    gpu_rd(gcc, GCC_GPU_GPLL0_VOTE), gpu_rd(gcc, GCC_GPU_MEMNOC_GFX_CBCR), gpu_rd(gcc, GCC_DDRSS_GPU_AXI_CBCR));
++			if (bergamota_board_joyeuse()) {
++				printf("BERGAMOTA GPU: hb: %s level %u | GCC cfg_ahb %#x gpll0-vote %#x memnoc_gfx %#x ddrss_gpu_axi %#x\n",
++				    a630_awake ? "on" : "slumber", a630_level, gpu_rd(gcc, GCC_GPU_CFG_AHB_CBCR),
++				    gpu_rd(gcc, GCC_GPU_GPLL0_VOTE), gpu_rd(gcc, GCC_GPU_MEMNOC_GFX_CBCR), gpu_rd(gcc, GCC_DDRSS_GPU_AXI_CBCR));
++			} else {
++				printf("BERGAMOTA GPU: hb: %s level %u | GCC usb30 gdscr %#x master %#x sleep %#x utmi %#x cfg-noc %#x aggre %#x ahb2phy %#x clkref %#x gpll0-vote %#x memnoc_gfx %#x ddrss_gpu_axi %#x\n",
++				    a630_awake ? "on" : "slumber", a630_level, gpu_rd(gcc, 0x0f004), gpu_rd(gcc, 0x0f010), gpu_rd(gcc, 0x0f014),
++				    gpu_rd(gcc, 0x0f018), gpu_rd(gcc, 0x0502c), gpu_rd(gcc, 0x8201c), gpu_rd(gcc, 0x6a004), gpu_rd(gcc, 0x8c010),
++				    gpu_rd(gcc, GCC_GPU_GPLL0_VOTE), gpu_rd(gcc, GCC_GPU_MEMNOC_GFX_CBCR), gpu_rd(gcc, GCC_DDRSS_GPU_AXI_CBCR));
++			}
+ 		}
+ 		bergamota_gpu_unlock();
+ 	}
+@@ -3974,14 +4117,17 @@ a630_run(int mode)
+ {
+ 	uint32_t gx_gdscr;
+ 
+-	printf("BERGAMOTA GPU: Adreno 630 bring-up, stage %d (GPU 0x%x, GMU 0x%x, gpucc 0x%x, SMMU 0x%x)\n",
+-	    mode, GPU_PA, GMU_PA, GPUCC_PA, SMMU_PA);
++	printf("BERGAMOTA GPU: Adreno %u bring-up, stage %d (GPU 0x%x, GMU 0x%x, gpucc 0x%x, SMMU 0x%x)\n",
++	    gpu_id_val(), mode, GPU_PA, GMU_PA, GPUCC_PA, SMMU_PA);
+ 	gcc = ml_io_map(GCC_PA, GCC_SIZE);
+ 	cc = ml_io_map(GPUCC_PA, GPUCC_SIZE);
+ 	if (gcc == 0 || cc == 0) {
+ 		printf("BERGAMOTA GPU: GCC/GPU CC map failed\n");
+ 		return;
+ 	}
++	if (mode >= 2 && (gpu_rd(gcc, GCC_GPU_CFG_AHB_CBCR) & CBCR_CLK_OFF)) {
++		(void)gpu_branch_on(gcc, GCC_GPU_CFG_AHB_CBCR, "cfg_ahb");
++	}
+ 	bool cx_up = gpu_report(&gx_gdscr);
+ 	if (mode >= 2 && !cx_up) {
+ 		if (!gpu_power_cx()) {
+@@ -4009,8 +4155,10 @@ a630_run(int mode)
+ 
+ 	void *fw = NULL;
+ 	size_t fwsize = 0;
+-	if (!bergamota_a630_fw_get("gmu-firmware", "a630_gmu.bin", &fw, &fwsize)) {
+-		printf("BERGAMOTA GPU: a630_gmu.bin not found (%s or ADT /bergamota-gpu gmu-firmware); GMU not booted\n", FW_DIR);
++	const char *gmu_fw_name = gpu_gmu_fw_name();
++	if (!bergamota_a630_fw_get("gmu-firmware", gmu_fw_name, &fw, &fwsize) &&
++	    (!bergamota_board_joyeuse() || !bergamota_a630_fw_get("gmu-firmware", "a630_gmu.bin", &fw, &fwsize))) {
++		printf("BERGAMOTA GPU: %s not found (%s or ADT /bergamota-gpu gmu-firmware); GMU not booted\n", gmu_fw_name, FW_DIR);
+ 		return;
+ 	}
+ 	if (mode == 3) {
+@@ -4081,13 +4229,15 @@ a630_thread(void *arg, wait_result_t wr)
+ 	/* Stages >= 3 need the firmware: the ADT, or the iOS root once it is mounted. */
+ 	void *fw = NULL;
+ 	size_t size = 0;
++	const char *gmu_fw_name = gpu_gmu_fw_name();
+ 	for (int t = 0;; t += 2) {
+-		if (bergamota_a630_fw_get("gmu-firmware", "a630_gmu.bin", &fw, &size)) {
++		if (bergamota_a630_fw_get("gmu-firmware", gmu_fw_name, &fw, &size) ||
++		    (bergamota_board_joyeuse() && bergamota_a630_fw_get("gmu-firmware", "a630_gmu.bin", &fw, &size))) {
+ 			bergamota_a630_fw_put(fw, size);
+ 			break;
+ 		}
+ 		if (t == 0 || t % 60 == 0) {
+-			printf("BERGAMOTA GPU: waiting for a630_gmu.bin (ADT /bergamota-gpu or %s), %d s\n", FW_DIR, t);
++			printf("BERGAMOTA GPU: waiting for %s (ADT /bergamota-gpu or %s), %d s\n", gmu_fw_name, FW_DIR, t);
+ 		}
+ 		if (t >= wait) {
+ 			printf("BERGAMOTA GPU: no GPU firmware after %d s; giving up (see docs/GPU_A630_BRINGUP.md)\n", t);
+@@ -4108,7 +4258,7 @@ bergamota_a630_probe(void)
+ 	int mode = 0;
+ 	thread_t thread;
+ 
+-	if (!bergamota_board_beryllium()) {
++	if (!bergamota_board_beryllium() && !bergamota_board_joyeuse()) {
+ 		return;
+ 	}
+ 	(void)PE_parse_boot_argn("bergamotagpu", &mode, sizeof(mode));
+@@ -4168,10 +4318,10 @@ bergamota_a630_probe(void)
+ 		if (PE_parse_boot_argn("bergamotagpubw", fb, sizeof(fb)) && fb[0] == 'l') {
+ 			a630_bw_linux = 1;
+ 		}
+-		if (PE_parse_boot_argn("bergamotagpumax", &v, sizeof(v)) && v >= 1 && v < (int)GPU_NLEVELS) {
++		if (PE_parse_boot_argn("bergamotagpumax", &v, sizeof(v)) && v >= 1 && v < (int)gpu_nlevels()) {
+ 			a630_level_max = (unsigned)v;
+ 		} else {
+-			a630_level_max = GPU_NLEVELS - 1;
++			a630_level_max = gpu_nlevels() - 1;
+ 		}
+ 		fb[0] = 0;
+ 		if (PE_parse_boot_argn("bergamotagpufreq", fb, sizeof(fb))) {
+diff --git a/bsd/dev/bergamota_a630_pas.c b/bsd/dev/bergamota_a630_pas.c
+index 3ccd765..ce89b42 100644
+--- a/bsd/dev/bergamota_a630_pas.c
++++ b/bsd/dev/bergamota_a630_pas.c
+@@ -51,7 +51,7 @@ bool bergamota_a630_zap_running(void);
+ #define SCM_RESUME_LIMIT        64u
+ #define SCM_BUSY_LIMIT          3u
+ 
+-#define ZAP_REGION_PA           0x8c415000ull   /* live DT gpu_region@0x8c415000 */
++#define ZAP_REGION_PA           (bergamota_board_joyeuse() ? 0x93b15000ull : 0x8c415000ull) /* live DT gpu_region */
+ #define ZAP_REGION_SIZE         0x2000u
+ #define MDT_MAX_PHDRS          16u
+ #define PT_LOAD                 1u
+@@ -193,8 +193,11 @@ bergamota_a630_zap_load(void)
+ 		return false;
+ 	}
+ 	zap_attempted = true;
+-	if (!bergamota_a630_fw_get("zap-mdt", "a630_zap.mdt", &mdt, &mdt_size) || mdt_size < 52 + 32 || mdt_size > 0x4000) {
+-		printf("BERGAMOTA GPU: a630_zap.mdt missing or invalid\n");
++	const char *zap_base = bergamota_board_joyeuse() ? "a615_zap" : "a630_zap";
++	char mdt_name[24];
++	snprintf(mdt_name, sizeof(mdt_name), "%s.mdt", zap_base);
++	if (!bergamota_a630_fw_get("zap-mdt", mdt_name, &mdt, &mdt_size) || mdt_size < 52 + 32 || mdt_size > 0x4000) {
++		printf("BERGAMOTA GPU: %s missing or invalid\n", mdt_name);
+ 		return false;
+ 	}
+ 	const uint8_t *e = mdt;
+@@ -286,7 +289,7 @@ bergamota_a630_zap_load(void)
+ 			continue;
+ 		}
+ 		char name[24];
+-		snprintf(name, sizeof(name), "a630_zap.b%02u", i);
++		snprintf(name, sizeof(name), "%s.b%02u", zap_base, i);
+ 		char prop[16];
+ 		snprintf(prop, sizeof(prop), "zap-b%02u", i);
+ 		if (!bergamota_a630_fw_get(prop, name, &seg, &seg_size) || seg_size != filesz || filesz > memsz) {
+diff --git a/iokit/Kernel/arm/BergamotaAdreno.cpp b/iokit/Kernel/arm/BergamotaAdreno.cpp
+index 19499e3..3d82c24 100644
+--- a/iokit/Kernel/arm/BergamotaAdreno.cpp
++++ b/iokit/Kernel/arm/BergamotaAdreno.cpp
+@@ -215,7 +215,9 @@ BergamotaAdrenoPublish(void)
+ 		svc->setName(BERGAMOTA_GPU_SERVICE_NAME);
+ 		svc->setProperty(kIOUserClientClassKey, agx ? "AGXDeviceUserClient" : "BergamotaAdrenoUserClient");
+ 		svc->setProperty("BergamotaGPUABIVersion", (uint64_t)BERGAMOTA_GPU_ABI_VERSION, 32);
+-		svc->setProperty("BergamotaGPUChipID", (uint64_t)0x06030001, 32);
++		uint64_t chip_id = 0x06030001;
++		(void)bergamota_gpu_param(BERGAMOTA_MSM_PARAM_CHIP_ID, &chip_id);
++		svc->setProperty("BergamotaGPUChipID", chip_id, 32);
+ 		svc->setProperty("BergamotaGPUABIMinor", (uint64_t)2, 32);
+ 		IOService *platform = IOService::getPlatform();
+ 		if (platform != NULL && svc->attach(platform)) {
+@@ -1376,8 +1378,11 @@ BergamotaAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
+ 		bergamota_gpu_lock();
+ 		r.info.abi_version = BERGAMOTA_GPU_ABI_VERSION;
+ 		r.info.flags = (bergamota_gpu_ready() ? 1u : 2u) | (gSboAlias ? BERGAMOTA_GPU_INFO_CAP_SBO_ALIAS : 0u);
+-		r.info.gpu_id = 630;
+-		r.info.chip_id = 0x06030001;
++		uint64_t gid = 630, cid = 0x06030001;
++		(void)bergamota_gpu_param(BERGAMOTA_MSM_PARAM_GPU_ID, &gid);
++		(void)bergamota_gpu_param(BERGAMOTA_MSM_PARAM_CHIP_ID, &cid);
++		r.info.gpu_id = (uint32_t)gid;
++		r.info.chip_id = (uint32_t)cid;
+ 		r.info.va_start = bergamota_gpu_param(BERGAMOTA_MSM_PARAM_VA_START, &v) ? v : 0;
+ 		r.info.va_size = bergamota_gpu_param(BERGAMOTA_MSM_PARAM_VA_SIZE, &v) ? v : 0;
+ 		r.info.last_fence = bergamota_gpu_ready() ? bergamota_gpu_fence_last() : 0;
+-- 
+2.43.0
+

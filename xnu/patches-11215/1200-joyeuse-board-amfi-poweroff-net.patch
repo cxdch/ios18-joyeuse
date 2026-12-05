@@ -1,0 +1,145 @@
+From b089ac5278d7c1ea1c0bc3af92d25548e33e4e3e Mon Sep 17 00:00:00 2001
+From: ios18-joyeuse <ios18-joyeuse@local>
+Date: Sat, 5 Dec 2026 03:32:41 +1200
+Subject: [PATCH] joyeuse: board helpers, arm64 DYLD policy, reboot
+ IMEM/WDT/poweroff, USB net & SMMU
+
+---
+ bsd/dev/bergamota_board.h  | 21 +++++++++++++++++++++
+ bsd/dev/bergamota_reboot.c | 10 +++++-----
+ bsd/dev/bergamota_usb.c    |  6 +++++-
+ bsd/kern/bergamota_amfi.c  |  3 +--
+ 4 files changed, 32 insertions(+), 8 deletions(-)
+
+diff --git a/bsd/dev/bergamota_board.h b/bsd/dev/bergamota_board.h
+index 9f48984..cad6296 100644
+--- a/bsd/dev/bergamota_board.h
++++ b/bsd/dev/bergamota_board.h
+@@ -3,6 +3,7 @@
+  * (tools/mkadt.py --board) names the board; everything else is common.
+  *   xiaomi,sweet      Redmi Note 10 Pro, SM7150 (default)
+  *   xiaomi,beryllium  Poco F1, SDM845
++ *   xiaomi,joyeuse    Redmi Note 9 Pro, SM7125
+  */
+ #ifndef _BERGAMOTA_BOARD_H_
+ #define _BERGAMOTA_BOARD_H_
+@@ -76,4 +77,24 @@ bergamota_board_beryllium(void)
+ 	return cached == 1;
+ }
+ 
++static inline bool
++bergamota_board_joyeuse(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		cached = bergamota_board_is("xiaomi,joyeuse") ? 1 : 0;
++	}
++	return cached == 1;
++}
++
++static inline bool
++bergamota_board_sm7125(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		cached = bergamota_board_is("qcom,sm7125") ? 1 : 0;
++	}
++	return cached == 1;
++}
++
+ #endif /* _BERGAMOTA_BOARD_H_ */
+diff --git a/bsd/dev/bergamota_reboot.c b/bsd/dev/bergamota_reboot.c
+index 12a3cff..4341736 100644
+--- a/bsd/dev/bergamota_reboot.c
++++ b/bsd/dev/bergamota_reboot.c
+@@ -69,13 +69,13 @@ extern void thread_deallocate(thread_t);
+ extern int hz;
+ 
+ #define SR_PSHOLD_PA     0x0c264000u
+-#define SR_IMEM_PA       0x146bf000u
++#define SR_IMEM_PA       (bergamota_board_joyeuse() ? 0x146aa000u : 0x146bf000u)
+ #define SR_IMEM_RESTART  0x65cu            /* restart_reason@65c */
+ #define SR_IMEM_BOOTLOADER 0x77665500u
+ #define SR_IMEM_RECOVERY   0x77665502u
+ #define SR_IMEM_BERGAMOTA  0x42455247u     /* 'BERG': our boot shim enters Bergamota fastboot (clears it) */
+ 
+-#define SR_WDT_PA        0x17980000u       /* qcom,wdt@17980000 */
++#define SR_WDT_PA        (bergamota_board_joyeuse() ? 0x17c10000u : 0x17980000u)
+ #define SR_WDT_RST       0x04u
+ #define SR_WDT_EN        0x08u
+ #define SR_WDT_BARK      0x10u
+@@ -262,7 +262,7 @@ bergamota_reboot_init(void)
+ {
+ 	char arg[16] = "";
+ 
+-	if (sr_ready || !bergamota_board_beryllium()) {
++	if (sr_ready || (!bergamota_board_beryllium() && !bergamota_board_joyeuse())) {
+ 		return;
+ 	}
+ 	if (PE_parse_boot_argn("bergamotareboot", arg, sizeof(arg))) {
+@@ -372,7 +372,7 @@ bergamota_reboot_restart(int panic_restart)
+ 		    mode == SR_RECOVERY ? SR_IMEM_RECOVERY : SR_IMEM_BERGAMOTA;
+ 		sr_imem[SR_IMEM_RESTART / 4] = magic;
+ 		__asm__ volatile ("dsb sy" ::: "memory");
+-		printf("BERGAMOTA REBOOT: IMEM restart_reason 0x146bf65c = 0x%08x\n", magic);
++		printf("BERGAMOTA REBOOT: IMEM restart_reason 0x%x = 0x%08x\n", SR_IMEM_PA + SR_IMEM_RESTART, magic);
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	*sr_pshold = 0;
+@@ -390,7 +390,7 @@ bergamota_reboot_restart(int panic_restart)
+ int
+ bergamota_reboot_poweroff(void)
+ {
+-	if (!bergamota_board_beryllium()) {
++	if (!bergamota_board_beryllium() && !bergamota_board_joyeuse()) {
+ 		return -1;
+ 	}
+ 	printf("BERGAMOTA REBOOT: powering off (PSCI SYSTEM_OFF)\n");
+diff --git a/bsd/dev/bergamota_usb.c b/bsd/dev/bergamota_usb.c
+index 0aeca8a..0d31d97 100644
+--- a/bsd/dev/bergamota_usb.c
++++ b/bsd/dev/bergamota_usb.c
+@@ -790,7 +790,7 @@ ud_if_detach(ifnet_t ifp __unused)
+ static void
+ ud_net_start(void)
+ {
+-	int net = bergamota_board_beryllium() ? 1 : 0;
++	int net = (bergamota_board_beryllium() || bergamota_board_joyeuse()) ? 1 : 0;
+ 	int route = 0;
+ 
+ 	PE_parse_boot_argn("bergamotanet", &net, sizeof(net));
+@@ -2145,6 +2145,10 @@ bergamota_usb_gadget_start(vm_offset_t dwc)
+ 		/* apps_smmu stream 0x740: the first DMA would fault and reset the SoC */
+ 		int se = bergamota_smmu_map_sid(0x740);
+ 		printf("BERGAMOTA USB: apps_smmu sid 0x740 -> %d\n", se);
++	} else if (bergamota_board_joyeuse()) {
++		/* SM7125 ssusb@a600000 uses apps_smmu stream ID 0x540 (miatoll.dts). */
++		int se = bergamota_smmu_map_sid(0x540);
++		printf("BERGAMOTA USB: apps_smmu sid 0x540 -> %d\n", se);
+ 	}
+ 
+ 	dwc_wr(GEVNTADRLO, (uint32_t)(ud.dma_pa + UD_EVT));
+diff --git a/bsd/kern/bergamota_amfi.c b/bsd/kern/bergamota_amfi.c
+index d4ad2bd..ae44609 100644
+--- a/bsd/kern/bergamota_amfi.c
++++ b/bsd/kern/bergamota_amfi.c
+@@ -741,7 +741,6 @@ struct bergamota_amfi_dyld_policy_req {
+ };
+ 
+ extern bool bergamota_arm64e_enabled(void);
+-extern bool bergamota_proc_is_arm64e(struct proc *p);
+ static uint64_t bergamota_amfi_ops_seen[4];
+ 
+ static int
+@@ -757,7 +756,7 @@ bergamota_amfi_name_syscall(struct proc *p, int call, user_addr_t arg)
+ 		uint64_t state = 0x86;
+ 		return copyout(&state, arg, sizeof(state));
+ 	}
+-	if (call == BERGAMOTA_AMFI_OP_DYLD_POLICY && bergamota_arm64e_enabled() && bergamota_proc_is_arm64e(p)) {
++	if (call == BERGAMOTA_AMFI_OP_DYLD_POLICY && bergamota_arm64e_enabled()) {
+ 		struct bergamota_amfi_dyld_policy_req req;
+ 		uint64_t allow = BERGAMOTA_AMFI_DYLD_ALLOW_ALL;
+ 		int error = copyin(arg, &req, sizeof(req));
+-- 
+2.43.0
+

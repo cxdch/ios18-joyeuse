@@ -31,11 +31,15 @@ def main():
     root.children = [c for c in root.children if c.name != 'bergamota-gpu']
     n = adt.Node()
     n.props.append(('name', 0, b'bergamota-gpu\0'))
-    n.props.append(('gmu-firmware', 0, open(os.path.join(a.fw, 'a630_gmu.bin'), 'rb').read()))
+    gmu = next((os.path.join(a.fw, f) for f in ('a618_gmu.bin', 'a630_gmu.bin') if os.path.exists(os.path.join(a.fw, f))), None)
+    if not gmu: sys.exit(f'{a.fw}: missing a618_gmu.bin / a630_gmu.bin')
+    n.props.append(('gmu-firmware', 0, open(gmu, 'rb').read()))
     n.props.append(('sqe-firmware', 0, open(os.path.join(a.fw, 'a630_sqe.fw'), 'rb').read()))
     if a.zap:
-        n.props.append(('zap-mdt', 0, open(os.path.join(a.zap, 'a630_zap.mdt'), 'rb').read()))
-        for f in sorted(glob.glob(os.path.join(a.zap, 'a630_zap.b[0-9][0-9]'))):
+        zbase = next((b for b in ('a615_zap', 'a630_zap') if os.path.exists(os.path.join(a.zap, b + '.mdt'))), None)
+        if not zbase: sys.exit(f'{a.zap}: missing a615_zap.mdt / a630_zap.mdt')
+        n.props.append(('zap-mdt', 0, open(os.path.join(a.zap, zbase + '.mdt'), 'rb').read()))
+        for f in sorted(glob.glob(os.path.join(a.zap, zbase + '.b[0-9][0-9]'))):
             n.props.append(('zap-' + f[-3:], 0, open(f, 'rb').read()))
     root.children.append(n)
     open(a.out, 'wb').write(adt.serialize(root))

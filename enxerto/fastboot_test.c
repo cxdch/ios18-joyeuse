@@ -453,6 +453,13 @@ static const char *tp_erase(void *ctx, const char *name)
 	const struct stor_part *p = stor_find(&g_stor, name, &why);
 	return p ? stor_erase(&g_stor, p) : why;
 }
+static const char *tp_read(void *ctx, const char *name, uint64_t off, uint8_t *dst, uint64_t len)
+{
+	(void)ctx;
+	const char *why;
+	const struct stor_part *p = stor_find(&g_stor, name, &why);
+	return p ? stor_read(&g_stor, p, off, dst, len) : why;
+}
 static const char *tp_hash(void *ctx, const char *name, uint64_t off, uint64_t len, uint32_t bs, uint8_t *out)
 {
 	(void)ctx;
@@ -481,6 +488,7 @@ static void setup_storage(int dup_boot, int bad_crc)
 	plat_stor.flash_end = tp_flash_end;
 	plat_stor.part_erase = tp_erase;
 	plat_stor.part_hash = tp_hash;
+	plat_stor.part_read = tp_read;
 	plat_stor.set_verify = tp_verify;
 	plat_stor.part_selftest = tp_selftest;
 	cur_platform = &plat_stor;
@@ -1215,6 +1223,30 @@ static void test_flash_protocol(void)
 	CHECK(resp_is(0, "OKAYselftest passed") && resp_starts(1, "FAILpartition not allowed") && resp_starts(2, "FAIL") /* logo: 1 MiB, too small */
 	      && resp_is(3, "OKAY") && resp_starts(4, "FAIL") && resp_starts(5, "FAIL"));
 	CHECK(total_writes() == 0 && win_on == win_off && win_on >= 1);
+
+	/* ---- oem sweetlog ---- */
+	setup_storage(0, 0);
+	reset_fake();
+	cmd("oem sweetlog"); /* dl_max is 1 MiB < 1025*4096: refused safely */
+	fb = run_session(&r);
+	CHECK(resp_starts(0, "FAIL"));
+	{
+		uint64_t loglen = 1025ULL * 4096ULL;
+		uint8_t *bigdl = malloc(5ULL << 20);
+		uint8_t *wantlog = pattern(loglen, 77);
+		const char *why;
+		const struct stor_part *ud = stor_find(&g_stor, "userdata", &why);
+		CHECK(ud != 0 && !stor_write(&g_stor, ud, ud->nblk * 4096ULL - loglen, wantlog, loglen));
+		plat_stor.dl_buf = bigdl;
+		plat_stor.dl_max = 5ULL << 20;
+		reset_fake();
+		cmd("oem sweetlog"); cmd("upload");
+		fb = run_session(&r);
+		CHECK(resp_is(0, "OKAYstaged 1025 blocks") && resp_is(1, "DATA00401000") && resp_is(2, "OKAY"));
+		CHECK(upload_len == loglen && !memcmp(upload_buf, wantlog, loglen));
+		free(wantlog);
+		free(bigdl);
+	}
 
 	/* ---- oem gpt / unknown oem ---- */
 	setup_storage(0, 0);

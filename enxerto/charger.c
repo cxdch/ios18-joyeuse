@@ -355,7 +355,15 @@ static void step(void)
 		cs.ctl = CTL_FAILED;
 		return;
 	}
+#if defined(BOARD_JOYEUSE)
+	if (plug && !unsafe(b))
+		(void)pmic_chg_write(0x1643u, 0x01u); /* SMB5 BARK_BITE_WDOG_PET */
+	cs.ctl = CTL_RO;
+	int wrote = 0;
+	(void)control;
+#else
 	int wrote = control(b);
+#endif
 
 	/* writes needed on 5 passes in a row: the hardware does not keep them */
 	cs.bad = wrote != 0 ? cs.bad + 1 : 0;

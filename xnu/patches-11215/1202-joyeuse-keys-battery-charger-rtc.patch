@@ -1,0 +1,273 @@
+From 7543bd2410d257be40debbca0e6b9022777ebeb3 Mon Sep 17 00:00:00 2001
+From: ios18-joyeuse <ios18-joyeuse@local>
+Date: Sat, 5 Dec 2026 12:11:53 +1200
+Subject: [PATCH] joyeuse: PM6150 RTC, QG OCV battery model, and SMB5 charger
+ watchdog pet
+
+---
+ bsd/dev/bergamota_charger.c                  | 97 +++++++++++++++++++-
+ iokit/Kernel/arm/BergamotaBattery.cpp        | 64 ++++++++++++-
+ iokit/Kernel/arm/BergamotaPlatformExpert.cpp |  6 +-
+ 3 files changed, 156 insertions(+), 11 deletions(-)
+
+diff --git a/bsd/dev/bergamota_charger.c b/bsd/dev/bergamota_charger.c
+index cf27ff2..c8cbbd4 100644
+--- a/bsd/dev/bergamota_charger.c
++++ b/bsd/dev/bergamota_charger.c
+@@ -725,6 +725,87 @@ sc_control(struct sc_snap *s)
+ 	return wrote;
+ }
+ 
++/*
++ * Redmi Note 9 Pro (joyeuse, SM7125): PM6150 SMB5 on SID 0 (base 0x1000).
++ * Never touches PMI8998 SID 2 registers. Mode 1 is read-only telemetry; mode 2
++ * pets the SMB5 hardware watchdog (MISC 0x1643 bit 0) every 5 s while plugged
++ * in and free of temperature/OV faults, stopping permanently on any fault or
++ * refused write.
++ */
++static void
++sc_thread_joyeuse(__unused void *arg, __unused wait_result_t wr)
++{
++	const unsigned period = sc_mode == 2 ? 5000u : SC_RO_PERIOD_MS;
++	unsigned since_log = SC_LOG_PERIOD_MS;
++	bool pet_stopped = false;
++	unsigned pets = 0;
++	uint8_t prev_st1 = 0xff, prev_usb = 0xff;
++
++	sc_sleep_ms(SC_START_DELAY_S * 1000u);
++	if (bergamota_spmi_init() != 0) {
++		printf("BERGAMOTA CHARGER: SPMI unavailable (joyeuse), charger not read\n");
++		sc_started = false;
++		thread_terminate(current_thread());
++		return;
++	}
++	if (sc_mode == 2) {
++		bergamota_spmi_charger_writes();
++	}
++	for (;;) {
++		uint8_t st1 = 0, st2 = 0, batif = 0, usb = 0, icl = 0, ppath = 0;
++		bool ok1 = bergamota_spmi_read(0, 0x1006u, &st1) == 0;
++		bool ok2 = bergamota_spmi_read(0, 0x1007u, &st2) == 0;
++		bool okb = bergamota_spmi_read(0, 0x1210u, &batif) == 0;
++		bool oku = bergamota_spmi_read(0, 0x1310u, &usb) == 0;
++		bool oki = bergamota_spmi_read(0, 0x1607u, &icl) == 0;
++		bool okp = bergamota_spmi_read(0, 0x160bu, &ppath) == 0;
++		bool plugged = oku && ((usb & 0x10u) != 0);
++		bool temp_bad = !okb || ((batif & 0x01u) != 0);
++		bool ov_bad = !ok2 || ((st2 & 0x02u) != 0);
++		bool ev = (ok1 && st1 != prev_st1) || (oku && ((usb & 0x10u) != (prev_usb & 0x10u)));
++
++		if (sc_mode == 2 && !pet_stopped && plugged) {
++			if (temp_bad || ov_bad) {
++				pet_stopped = true;
++				ev = true;
++				printf("BERGAMOTA CHARGER: SMB5 watchdog pet stopped (%s)\n",
++				    temp_bad ? "battery temp out of range" : "OV/status2 fault");
++			} else {
++				uint8_t pet = 1u;
++				if (bergamota_spmi_write(0, 0x1643u, &pet, 1) == 0) {
++					pets++;
++				} else {
++					pet_stopped = true;
++					ev = true;
++					printf("BERGAMOTA CHARGER: SMB5 watchdog pet refused (0x1643); stopped\n");
++				}
++			}
++		}
++		unsigned next = sc_cur ^ 1u;
++		size_t n = 0;
++		n = sc_cat(sc_text[next], sizeof(sc_text[next]), n,
++		    "bergamota_charger v1 board=joyeuse mode=%d plugged=%d state=%u st1=%#x st2=%#x batif=%#x ppath=%#x icl_ma=%d wdog_pets=%u wdog_ok=%d",
++		    sc_mode, plugged ? 1 : 0, ok1 ? (unsigned)(st1 & 7u) : 7u,
++		    st1, st2, batif, ppath, oki ? (int)(icl * 25u) : -1, pets, pet_stopped ? 0 : 1);
++		sc_text[next][n] = 0;
++		__atomic_store_n(&sc_cur, next, __ATOMIC_RELEASE);
++		sc_started = true;
++		since_log += period;
++		if (ev || since_log >= SC_LOG_PERIOD_MS) {
++			printf("BERGAMOTA CHARGER: %s\n", sc_text[next]);
++			since_log = 0;
++		}
++		if (ok1) {
++			prev_st1 = st1;
++		}
++		if (oku) {
++			prev_usb = usb;
++		}
++		(void)okp;
++		sc_sleep_ms(period);
++	}
++}
++
+ static void
+ sc_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -778,7 +859,7 @@ bergamota_charger_start(void)
+ 	thread_t thread;
+ 	int mode = 1;
+ 
+-	if (!bergamota_board_beryllium()) {
++	if (!bergamota_board_beryllium() && !bergamota_board_joyeuse()) {
+ 		return;
+ 	}
+ 	(void)PE_parse_boot_argn("bergamotacharger", &mode, sizeof(mode));
+@@ -801,11 +882,17 @@ bergamota_charger_start(void)
+ 		sc_aiclrerun = 1;
+ 	}
+ 	sc_mode = mode;
+-	if (kernel_thread_start((thread_continue_t)sc_thread, NULL, &thread) == KERN_SUCCESS) {
++	thread_continue_t fn = bergamota_board_joyeuse() ? (thread_continue_t)sc_thread_joyeuse : (thread_continue_t)sc_thread;
++	if (kernel_thread_start(fn, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+-		printf("BERGAMOTA CHARGER: %s, first sample in %u s (ICL cap %u mA, FCC %u mA, float <= %u uV)\n",
+-		    mode == 2 ? "control (bergamotacharger=2)" : "read only (bergamotacharger=1)", SC_START_DELAY_S,
+-		    sc_icl_cap_ma, sc_fcc_ma, 3487500u + 7500u * SC_FV_RAW_MAX);
++		if (bergamota_board_joyeuse()) {
++			printf("BERGAMOTA CHARGER: joyeuse PM6150 SMB5 %s, first sample in %u s\n",
++			    mode == 2 ? "watchdog pet (bergamotacharger=2)" : "read only (bergamotacharger=1)", SC_START_DELAY_S);
++		} else {
++			printf("BERGAMOTA CHARGER: %s, first sample in %u s (ICL cap %u mA, FCC %u mA, float <= %u uV)\n",
++			    mode == 2 ? "control (bergamotacharger=2)" : "read only (bergamotacharger=1)", SC_START_DELAY_S,
++			    sc_icl_cap_ma, sc_fcc_ma, 3487500u + 7500u * SC_FV_RAW_MAX);
++		}
+ 	} else {
+ 		sc_mode = 0;
+ 		printf("BERGAMOTA CHARGER: kernel_thread_start failed\n");
+diff --git a/iokit/Kernel/arm/BergamotaBattery.cpp b/iokit/Kernel/arm/BergamotaBattery.cpp
+index 645315b..ef13030 100644
+--- a/iokit/Kernel/arm/BergamotaBattery.cpp
++++ b/iokit/Kernel/arm/BergamotaBattery.cpp
+@@ -55,6 +55,7 @@ private:
+ 	static bool readWord(unsigned address, uint16_t *value, unsigned sid = 0);
+ 	void pollBeryllium(void);
+ 	static unsigned estimatePercent(unsigned mv);
++	static unsigned estimatePercentJoyeuse(unsigned mv, int ma);
+ };
+ OSDefineMetaClassAndStructors(BergamotaBattery, IOPMPowerSource);
+ 
+@@ -249,7 +250,7 @@ BergamotaBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	int mode = measured ? 1 : 0;
+ 	if (mode != fLastMode) {
+ 		IOLog("BERGAMOTA BATTERY: %s, %u%% %umV external=%d charging=%d\n",
+-		    measured ? (bergamota_board_beryllium() ? "PMI8998 FG SOC" : "PM6150 / estimated SOC") : "static fallback",
++		    measured ? (bergamota_board_beryllium() ? "PMI8998 FG SOC" : (bergamota_board_joyeuse() ? "PM6150 QG OCV" : "PM6150 / estimated SOC")) : "static fallback",
+ 		    percent, mv, external, charging);
+ 		fLastMode = mode;
+ 	}
+@@ -298,6 +299,46 @@ BergamotaBattery::estimatePercent(unsigned mv)
+ 	return 100;
+ }
+ 
++/*
++ * Redmi Note 9 Pro (joyeuse, 5020 mAh cell): 56-point 25 C OCV LUT from
++ * dtbo qcom,SUNWODA_5020mAh pc-temp-v1-lut (mV, descending, tenths of %).
++ * Compensates IR drop (~100 mOhm) using measured QG current (positive = charging).
++ */
++unsigned
++BergamotaBattery::estimatePercentJoyeuse(unsigned mv, int ma)
++{
++	static const uint16_t ocv_pm[56] = {
++		1000, 980, 960, 940, 920, 900, 880, 860, 840, 820, 800, 780, 760, 740,
++		720, 700, 680, 660, 640, 620, 600, 580, 560, 540, 520, 500, 480, 460,
++		440, 420, 400, 380, 360, 340, 320, 300, 280, 260, 240, 220, 200, 180,
++		160, 140, 120, 100, 90, 80, 70, 60, 50, 40, 30, 20, 10, 0,
++	};
++	static const uint16_t ocv_mv[56] = {
++		4435, 4413, 4392, 4371, 4350, 4329, 4305, 4280, 4254, 4230, 4205, 4181,
++		4157, 4134, 4111, 4090, 4069, 4048, 4029, 4011, 3993, 3971, 3947, 3926,
++		3905, 3888, 3877, 3867, 3859, 3850, 3842, 3835, 3828, 3822, 3817, 3812,
++		3807, 3802, 3795, 3786, 3776, 3764, 3751, 3734, 3719, 3710, 3707, 3705,
++		3703, 3698, 3673, 3629, 3570, 3489, 3361, 3000,
++	};
++	int rest = (int)mv - (ma * 100) / 1000;
++	if (rest >= (int)ocv_mv[0]) {
++		return 100;
++	}
++	if (rest <= (int)ocv_mv[55]) {
++		return 1;
++	}
++	for (unsigned i = 1; i < 56; ++i) {
++		if (rest >= (int)ocv_mv[i]) {
++			int hi_v = ocv_mv[i - 1], lo_v = ocv_mv[i];
++			int hi_p = ocv_pm[i - 1], lo_p = ocv_pm[i];
++			int pm = lo_p + (hi_v > lo_v ? (rest - lo_v) * (hi_p - lo_p) / (hi_v - lo_v) : 0);
++			unsigned pct = (unsigned)((pm + 5) / 10);
++			return pct == 0 ? 1u : (pct > 100u ? 100u : pct);
++		}
++	}
++	return 1;
++}
++
+ /*
+  * Poco F1: PMI8998 (SID 2) FG gen3 + SMB2 charger, read-only, as Linux
+  * qpnp-fg-gen3.c / smb-reg.h. The FG keeps its own calibrated monotonic
+@@ -371,10 +412,20 @@ BergamotaBattery::poll(void)
+ 	unsigned mv = valid ? (unsigned)(((uint64_t)rawVoltage * 194637u) / 1000000u) : 0;
+ 	/* Zero, reset, floating, or implausible data cannot become 0% battery. */
+ 	valid = valid && mv >= 2800 && mv <= 4600;
++	static bool qg_seen;
+ 	if (!valid) {
+-		publish(100, 4200, 0, true, true, false, true, false, false);
++		if (!qg_seen) {
++			publish(100, 4200, 0, true, true, false, true, false, false);
++		}
+ 		return;
+ 	}
++	if (!qg_seen && bergamota_board_joyeuse()) {
++		uint8_t sdam_v = 0, sdam_soc = 0;
++		if (!bergamota_spmi_read(0, 0xb646, &sdam_v) && !bergamota_spmi_read(0, 0xb647, &sdam_soc)) {
++			IOLog("BERGAMOTA BATTERY: PM6150 QG-SDAM valid=%u soc=%u%%\n", sdam_v, sdam_soc);
++		}
++	}
++	qg_seen = true;
+ 	bool external = (usb & 0x10u) != 0;
+ 	bool capable = external && (path & 0x10u) && (path & 1u) && !(path & 0x40u);
+ 	unsigned state = charger & 7u;
+@@ -393,7 +444,14 @@ BergamotaBattery::poll(void)
+ 		/* Linux: negative=charging; IOPMPowerSource: positive=charging, mA. */
+ 		ma = (int)(-((int64_t)signedRaw * (subtype == 3 ? 152588 : 305176)) / 1000000);
+ 	}
+-	publish(full ? 100 : estimatePercent(mv), mv, ma, external, capable,
++	unsigned pct;
++	if (bergamota_board_joyeuse()) {
++		int rest_mv = (int)mv - (currentValid ? (ma * 100) / 1000 : 0);
++		pct = (full && rest_mv >= 4300) ? 100u : estimatePercentJoyeuse(mv, currentValid ? ma : 0);
++	} else {
++		pct = full ? 100u : estimatePercent(mv);
++	}
++	publish(pct, mv, ma, external, capable,
+ 	    charging, full, true, currentValid);
+ }
+ 
+diff --git a/iokit/Kernel/arm/BergamotaPlatformExpert.cpp b/iokit/Kernel/arm/BergamotaPlatformExpert.cpp
+index 586a812..4f522fe 100644
+--- a/iokit/Kernel/arm/BergamotaPlatformExpert.cpp
++++ b/iokit/Kernel/arm/BergamotaPlatformExpert.cpp
+@@ -41,7 +41,7 @@ BergamotaPlatformExpert::start(IOService *provider)
+ 	}
+ 	registerService();
+ 	IOLog("BERGAMOTA: platform expert registered\n");
+-	if (bergamota_board_beryllium()) {
++	if (bergamota_board_beryllium() || bergamota_board_joyeuse()) {
+ 		publishResource("IORTC");       /* 0245: the PM8998 RTC below; IOKitInitializeTime waits up to 30 s for it */
+ 	}
+ 	return true;
+@@ -88,13 +88,13 @@ BergamotaPlatformExpert::haltRestart(unsigned int type)
+ long
+ BergamotaPlatformExpert::getGMTTimeOfDay(void)
+ {
+-	return bergamota_board_beryllium() ? (long)bergamota_rtc_get() : 0;
++	return (bergamota_board_beryllium() || bergamota_board_joyeuse()) ? (long)bergamota_rtc_get() : 0;
+ }
+ 
+ void
+ BergamotaPlatformExpert::setGMTTimeOfDay(long secs)
+ {
+-	if (bergamota_board_beryllium() && secs > 0) {
++	if ((bergamota_board_beryllium() || bergamota_board_joyeuse()) && secs > 0) {
+ 		bergamota_rtc_set((uint64_t)secs);
+ 	}
+ }
+-- 
+2.43.0
+

@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+SDK="${IOS_SDK:-$ROOT/research/ios18-sdk/iPhoneOS18.7.sdk}"
+TOOL="${IOS_CLANG_BIN:-clang-18}"
+ARCH="arm64e"
+MINVER="18.0"
+HAVE_SYSROOT=0
+COMPILE_ONLY=0
+OUT_PATH=""
+ARGS=()
+i=0
+argv=("$@")
+n=${#argv[@]}
+while [ $i -lt $n ]; do
+  a="${argv[$i]}"
+  case "$a" in
+    -c|-S|-E|-M|-MM)
+      COMPILE_ONLY=1
+      ARGS+=("$a")
+      ;;
+    -arch)
+      i=$((i + 1))
+      ARCH="${argv[$i]}"
+      ;;
+    -isysroot)
+      HAVE_SYSROOT=1
+      ARGS+=("$a")
+      i=$((i + 1))
+      ARGS+=("${argv[$i]}")
+      ;;
+    -o)
+      ARGS+=("$a")
+      i=$((i + 1))
+      OUT_PATH="${argv[$i]}"
+      ARGS+=("$OUT_PATH")
+      ;;
+    -miphoneos-version-min=*|-mios-version-min=*)
+      MINVER="${a#*=}"
+      ;;
+    *)
+      ARGS+=("$a")
+      ;;
+  esac
+  i=$((i + 1))
+done
+TARGET="${ARCH}-apple-ios${MINVER}"
+EXTRA=()
+[ "$HAVE_SYSROOT" = 1 ] || EXTRA+=("-isysroot" "$SDK")
+if [ "$COMPILE_ONLY" = 0 ]; then
+  EXTRA+=("-fuse-ld=$HERE/ios-ld")
+  exec "$TOOL" -target "$TARGET" "${EXTRA[@]}" "${ARGS[@]}"
+fi
+"$TOOL" -target "$TARGET" "${EXTRA[@]}" "${ARGS[@]}"
+if [ "$ARCH" = "arm64e" ] && [ -n "$OUT_PATH" ] && [ -f "$OUT_PATH" ]; then
+  python3 "$HERE/patch-arm64e-abi.py" "$OUT_PATH"
+fi

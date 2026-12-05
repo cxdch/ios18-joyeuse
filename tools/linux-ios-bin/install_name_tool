@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+exec "$HOME/theos/toolchain/linux/iphone/bin/install_name_tool" "$@"

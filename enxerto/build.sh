@@ -89,10 +89,17 @@ if [ "$BOARD" = beryllium ]; then
 		--base 0 --kernel_offset 0x8000 --ramdisk_offset 0x1000000 \
 		--tags_offset 0x100 --pagesize 4096 --os_version 16.0.0 --os_patch_level 2025-06 \
 		--cmdline "console=null bergamota.charge=1" -o out/charge-test.img
+else
+	mkbootimg --header_version 2 --kernel out/Image --ramdisk out/ramdisk-empty.bin \
+		--dtb "$DTB" --base 0 --kernel_offset 0x8000 --ramdisk_offset 0x1000000 \
+		--tags_offset 0x100 --dtb_offset 0x1f00000 --pagesize 4096 \
+		--os_version 17.0.0 --os_patch_level 2035-06 \
+		--cmdline "console=null bergamota.charge=1" -o out/charge-test.img
 fi
 # Host render of the console layout and the boot screen (out/host.ppm, out/preview/*.ppm).
 mkdir -p out/preview
-cc -O1 -Wall $([ "$BOARD" = beryllium ] && echo -DBOARD_BERYLLIUM) $([ "${BOOTLOG:-0}" = 0 ] || echo -DBOOTUI_LOG=1) -o out/host_test console.c artdraw.c bootui.c fbui.c charge.c host_test.c && ./out/host_test
+BOARD_DEF=$([ "$BOARD" = beryllium ] && echo -DBOARD_BERYLLIUM || ([ "$BOARD" = joyeuse ] && echo -DBOARD_JOYEUSE || true))
+cc -O1 -Wall $BOARD_DEF $([ "${BOOTLOG:-0}" = 0 ] || echo -DBOOTUI_LOG=1) -o out/host_test console.c artdraw.c bootui.c fbui.c charge.c host_test.c && ./out/host_test
 # Host tests of the fastboot protocol, the sparse parser, GPT/allowlist storage and BLAKE2b (fake storage).
 cc -O1 -Wall -Wextra -o out/fastboot_test fastboot.c sparse.c storage.c blake2b.c fastboot_test.c && ./out/fastboot_test
 # The image Bergamota (the Mac app) boots from ABL with `fastboot boot`: fastboot forced on, empty ramdisk.
@@ -101,7 +108,13 @@ if [ "$BOARD" = beryllium ]; then
 		--base 0 --kernel_offset 0x8000 --ramdisk_offset 0x1000000 \
 		--tags_offset 0x100 --pagesize 4096 --os_version 16.0.0 --os_patch_level 2025-06 \
 		--cmdline "console=null bergamota.fastboot=1" -o out/bergamota-fastboot.img
-	# same image under the name the Mac app looks for first (the flash-capable build)
+	cp out/bergamota-fastboot.img out/bergamota-fastboot-flash.img
+else
+	mkbootimg --header_version 2 --kernel out/Image --ramdisk out/ramdisk-empty.bin \
+		--dtb "$DTB" --base 0 --kernel_offset 0x8000 --ramdisk_offset 0x1000000 \
+		--tags_offset 0x100 --dtb_offset 0x1f00000 --pagesize 4096 \
+		--os_version 17.0.0 --os_patch_level 2035-06 \
+		--cmdline "console=null bergamota.fastboot=1" -o out/bergamota-fastboot.img
 	cp out/bergamota-fastboot.img out/bergamota-fastboot-flash.img
 fi
 # IMGSUFFIX=-chg: also keep the images under suffixed names (never overwrites another build's files)

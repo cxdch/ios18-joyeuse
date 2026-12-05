@@ -57,6 +57,7 @@ struct fb_platform {
 	const char *(*part_erase)(void *ctx, const char *name);
 	/* 16 bytes (BLAKE2b-128) per block of bs bytes into out; bs is a power of two, 4 KiB..2 MiB */
 	const char *(*part_hash)(void *ctx, const char *name, uint64_t off, uint64_t len, uint32_t bs, uint8_t *out);
+	const char *(*part_read)(void *ctx, const char *name, uint64_t off, uint8_t *dst, uint64_t len);
 	void (*set_verify)(void *ctx, int on);
 	/* oem selftest:<p>: read-only UFS read-path test with dirty caches (NULL = pass) */
 	const char *(*part_selftest)(void *ctx, const char *name);

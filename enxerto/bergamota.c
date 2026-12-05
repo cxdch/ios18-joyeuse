@@ -672,6 +672,15 @@ static const char *p_part_erase(void *ctx, const char *name)
 	return e ? e : stor_sync(&g_stor, p);
 }
 
+static const char *p_part_read(void *ctx, const char *name, uint64_t off, uint8_t *dst, uint64_t len)
+{
+	const char *why;
+	const struct stor_part *p = st_part(name, &why);
+
+	(void)ctx;
+	return p ? stor_read(&g_stor, p, off, dst, len) : why;
+}
+
 static const char *p_part_hash(void *ctx, const char *name, uint64_t off, uint64_t len, uint32_t bs, uint8_t *out)
 {
 	const char *why;
@@ -842,6 +851,7 @@ const char *bergamota_fastboot(uintptr_t dtb)
 	pl.flash_end = p_flash_end;
 	pl.part_erase = p_part_erase;
 	pl.part_hash = p_part_hash;
+	pl.part_read = p_part_read;
 	pl.set_verify = p_set_verify;
 	pl.part_selftest = p_part_selftest;
 	pl.set_ufs_depth = p_set_ufs_depth;

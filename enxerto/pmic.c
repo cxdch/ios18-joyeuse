@@ -15,6 +15,32 @@
 #define SP_NO_APID	0xffffU
 #define SP_CACHE	12
 
+#if defined(BOARD_JOYEUSE)
+#define SID_PM8998	0	/* PM6150 PON, SMB5 charger, QGauge */
+#define SID_PMI8998	0
+#define SID_WLED	5	/* PM6150L WLED5 on SID 5 */
+
+/* PM6150 SMB5 charger & QGauge registers (SID 0) */
+#define CHGR_STATUS_1	0x1006
+#define USBIN_APSD	0x1308
+#define USBIN_RT	0x1310
+#define QG_SUBTYPE	0x4805
+#define QG_STATUS1	0x4808
+#define QG_LAST_V	0x48c0	/* 194.637 uV / bit */
+#define QG_LAST_I	0x48c2	/* signed: 152.588 or 305.176 uA / bit, > 0 discharging */
+#define QG_SDAM_VALID	0xb646
+#define QG_SDAM_SOC	0xb647
+
+/* PM6150 PON (SID 0, base 0x800) */
+#define PON_REASON1	0x0808
+#define PON_RT		0x0810
+
+/* PM6150L WLED5 (SID 5): control 0xd800, sink 0xd900 */
+#define WLED_MOD_EN	0xd846
+#define WLED_SYNC	0xd965
+#define WLED_BRIGHT(n)	(0xd953 + 0x10 * (n))
+#define WLED_SYNC_MASK	0x03
+#else
 #define SID_PM8998	0
 #define SID_PMI8998	2
 #define SID_WLED	3	/* PMI8998 WLED lives on the second PMI8998 SID */
@@ -36,6 +62,7 @@
 #define WLED_SYNC	0xd947
 #define WLED_BRIGHT(n)	(0xd957 + 0x10 * (n))
 #define WLED_SYNC_MASK	0x0f
+#endif
 
 static int sp_ready;
 static unsigned sp_count;
@@ -186,6 +213,32 @@ void pmic_read_batt(struct pmic_batt *b)
 			b->chg = PMIC_CHG_FULL;
 	}
 
+#if defined(BOARD_JOYEUSE)
+	(void)msoc2;
+	uint8_t qg_st = 0, qg_sub = 0, sdam_v = 0, sdam_soc = 0;
+	if (spmi_read(SID_PMI8998, QG_STATUS1, &qg_st) || !(qg_st & 1u) || read_word(SID_PMI8998, QG_LAST_V, &rv))
+		return;
+	unsigned mv = (unsigned)(((uint64_t)rv * 194637u) / 1000000u);
+	if (mv < 2800 || mv > 4600)
+		return;
+	b->mv = mv;
+	if (!spmi_read(SID_PMI8998, QG_SDAM_VALID, &sdam_v) && sdam_v &&
+	    !spmi_read(SID_PMI8998, QG_SDAM_SOC, &sdam_soc) && sdam_soc <= 100) {
+		msoc = sdam_soc;
+	} else {
+		/* Linear OCV approximation fallback when SDAM is empty */
+		msoc = mv >= 4350 ? 100 : mv <= 3400 ? 0 : (uint8_t)((mv - 3400) * 100u / 950u);
+	}
+	b->msoc_raw = msoc;
+	b->soc = b->chg == PMIC_CHG_FULL ? 100 : msoc;
+	if (!read_word(SID_PMI8998, QG_LAST_I, &rc)) {
+		(void)spmi_read(SID_PMI8998, QG_SUBTYPE, &qg_sub);
+		int raw = (rc & 0x8000) ? (int)rc - 65536 : (int)rc;
+		int64_t step = (qg_sub == 0x03) ? 152588LL : 305176LL;
+		b->ma = (int)(-(raw * step) / 1000000LL);
+		b->ma_valid = 1;
+	}
+#else
 	/* FG: two equal reads of the monotonic SOC (fg_get_msoc_raw) */
 	int ok = 0;
 	for (unsigned i = 0; i < 5 && !ok; i++)
@@ -207,6 +260,7 @@ void pmic_read_batt(struct pmic_batt *b)
 		b->ma = (int)(-((int64_t)raw * 488281) / 1000000);
 		b->ma_valid = 1;
 	}
+#endif
 	b->valid = 1;
 }
 
@@ -230,6 +284,23 @@ int pmic_pon_reason(void)
 
 static int write_allowed(unsigned sid, unsigned addr, unsigned len)
 {
+#if defined(BOARD_JOYEUSE)
+	if (sid == SID_PMI8998) {
+		/* SMB5 charger: only watchdog pet (MISC 0x1643) is writable on joyeuse. */
+		return len == 1 && addr == 0x1643;
+	}
+	if (sid != SID_WLED)
+		return 0;
+	switch (addr) {
+	case 0xd965:	/* WLED5 sink SYNC */
+		return len == 1;
+	case 0xd953:	/* modulator A / B brightness, 12 bit */
+	case 0xd963:
+		return len >= 1 && len <= 2;
+	default:
+		return 0;
+	}
+#else
 	if (sid == SID_PMI8998) {
 		/*
 		 * SMB2 charger, single bytes: the seven registers xnu's sp_write_allowed lets bergamotacharger=2
@@ -261,6 +332,7 @@ static int write_allowed(unsigned sid, unsigned addr, unsigned len)
 	default:
 		return 0;
 	}
+#endif
 }
 
 /* EXT_WRITEL of 1..2 bytes through the APID's write channel, only if EE 0 owns the APID. */

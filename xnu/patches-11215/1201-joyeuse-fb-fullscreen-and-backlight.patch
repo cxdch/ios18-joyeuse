@@ -1,0 +1,415 @@
+From 73f3c8ff09d34cae3f3c8d200e13ffd5ce94712b Mon Sep 17 00:00:00 2001
+From: ios18-joyeuse <ios18-joyeuse@local>
+Date: Sat, 5 Dec 2026 03:33:59 +1200
+Subject: [PATCH] joyeuse: fullscreen 2x display/touch scaling, PM6150/PM6150L
+ SPMI, WLED5 backlight
+
+---
+ bsd/dev/bergamota_spmi.c                  |  39 +++-
+ bsd/dev/bergamota_spmi.h                  |   6 +-
+ iokit/Kernel/arm/BergamotaFramebuffer.cpp | 216 ++++++++++++++--------
+ iokit/Kernel/arm/hid/BergamotaHID.cpp     |   6 +-
+ 4 files changed, 188 insertions(+), 79 deletions(-)
+
+diff --git a/bsd/dev/bergamota_spmi.c b/bsd/dev/bergamota_spmi.c
+index c6229ac..a9cccb5 100644
+--- a/bsd/dev/bergamota_spmi.c
++++ b/bsd/dev/bergamota_spmi.c
+@@ -159,6 +159,17 @@ bergamota_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 		    peripheral == 0x45)) ||
+ 		    (sid == 3 && (peripheral == 0xd8 || peripheral == 0xd9)) ||
+ 		    (sid == 0 && (peripheral == 0x08 || peripheral == 0x60 || peripheral == 0x61));  /* 0x60/0x61: PM8998 RTC, alarm (bergamota_rtc_*) */
++	} else if (bergamota_board_joyeuse()) {
++		/*
++		 * joyeuse (SM7125):
++		 *   SID 0 (PM6150):  PON 0x08, SMB5 0x10..0x13 / 0x16, QG 0x48, RTC 0x60/0x61, QG-SDAM 0xb6
++		 *   SID 5 (PM6150L): WLED5 ctrl 0xd8 / sink 0xd9, flash 0xd3
++		 */
++		allowed = (sid == 0 && (peripheral == 0x08 || peripheral == 0x10 ||
++		    peripheral == 0x11 || peripheral == 0x12 || peripheral == 0x13 ||
++		    peripheral == 0x16 || peripheral == 0x48 || peripheral == 0x60 ||
++		    peripheral == 0x61 || peripheral == 0xb6)) ||
++		    (sid == 5 && (peripheral == 0xd3 || peripheral == 0xd8 || peripheral == 0xd9));
+ 	} else {
+ 		allowed = sid == 0 && (peripheral == 0x10 || peripheral == 0x11 ||
+ 		    peripheral == 0x12 || peripheral == 0x13 || peripheral == 0x48);
+@@ -227,7 +238,31 @@ bergamota_spmi_charger_writes(void)
+ static bool
+ sp_write_allowed(unsigned sid, unsigned addr, unsigned len)
+ {
+-	if (!bergamota_board_beryllium() || len < 1 || len > 2) {
++	if ((!bergamota_board_beryllium() && !bergamota_board_joyeuse()) || len < 1 || len > 2) {
++		return false;
++	}
++	if (bergamota_board_joyeuse()) {
++		if (sid == 0) {
++			/* PON spare, RTC alarm data (offset), or SMB5 watchdog pet (0x1643) when unlocked. */
++			if (addr == 0x1643u && len == 1 && sp_charger_writes) {
++				return true;
++			}
++			return (addr == 0x088fu && len == 1) || (addr >= 0x6140u && addr + len <= 0x6144u);
++		}
++		if (sid == 5) {
++			/* PM6150L WLED5 sink modulator A/B brightness (0xd953/0xd963, 2B LE) and SYNC (0xd965, 1B). */
++			switch (addr) {
++			case 0xd954u:
++			case 0xd964u:
++			case 0xd965u:
++				return len == 1;
++			case 0xd953u:
++			case 0xd963u:
++				return true;
++			default:
++				return false;
++			}
++		}
+ 		return false;
+ 	}
+ 	if (sid == 2) {
+@@ -416,7 +451,7 @@ static int
+ sr_raw(uint32_t *raw)
+ {
+ 	uint8_t ctrl = 0, b0 = 0;
+-	if (!bergamota_board_beryllium() || bergamota_spmi_init() != 0 || bergamota_spmi_read(0, SR_RTC_CTRL, &ctrl) != 0 ||
++	if ((!bergamota_board_beryllium() && !bergamota_board_joyeuse()) || bergamota_spmi_init() != 0 || bergamota_spmi_read(0, SR_RTC_CTRL, &ctrl) != 0 ||
+ 	    !(ctrl & SR_EN)) {
+ 		return -1;
+ 	}
+diff --git a/bsd/dev/bergamota_spmi.h b/bsd/dev/bergamota_spmi.h
+index dbb5e66..cfdc7f2 100644
+--- a/bsd/dev/bergamota_spmi.h
++++ b/bsd/dev/bergamota_spmi.h
+@@ -9,17 +9,17 @@ int bergamota_spmi_init(void);
+ /* Thread context only; 0 success, -1 failure; *out unchanged on failure. */
+ int bergamota_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ /*
+- * Poco F1 only: 1..2 byte EXT_WRITEL restricted to the PMI8998 WLED sink
++ * Poco F1 / joyeuse: 1..2 byte EXT_WRITEL restricted to whitelisted PMIC registers
+  * brightness/sync registers (see bergamota_spmi.c). Thread context only.
+  */
+ int bergamota_spmi_write(unsigned sid, unsigned addr, const uint8_t *data, unsigned len);
+-/* Poco F1: unlock the seven PMI8998 charger registers of bergamota_spmi_write (bergamotacharger=2 only). */
++/* Poco F1 / joyeuse: unlock whitelisted charger registers of bergamota_spmi_write. */
+ void bergamota_spmi_charger_writes(void);
+ /* Thread context: prepare a whitelisted write for later atomic use (0 ok). */
+ int bergamota_spmi_prepare_write(unsigned sid, unsigned addr);
+ /* Reset time: no more sleeping locks or mappings in this module. */
+ void bergamota_spmi_atomic(void);
+-/* Poco F1 wall clock from the PM8998 RTC (patch 0245). Thread context. get: Unix seconds, 0 none. */
++/* Wall clock from the PMIC RTC (PM8998 / PM6150, SID 0). Thread context. get: Unix seconds, 0 none. */
+ uint64_t bergamota_rtc_get(void);
+ void bergamota_rtc_set(uint64_t unix_secs);
+ #ifdef __cplusplus
+diff --git a/iokit/Kernel/arm/BergamotaFramebuffer.cpp b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+index 6b1af30..2ad3041 100644
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -497,10 +497,15 @@ public:
+ 	bool          waitReplace(void);
+ 	void          notePhase(uint64_t obs);
+ 	void          zcReleaseAll(void);
+-	/* WLED backlight fade (bergamotafb_blfade) */
+-	bool          fBlOK, fBlackDone;
++	/* WLED backlight fade (bergamotafb_blfade; PMI8998 WLED4 or PM6150L WLED5) */
++	bool          fBlOK, fBlackDone, fWled5;
++	uint8_t       fWledSid, fWledSyncMask;
++	uint16_t      fWledBrtReg[2], fWledSyncReg;
++	unsigned      fWledStrings;
+ 	uint32_t      fBlPos;           /* 0 = off .. BERGAMOTA_FB_BL_STEPS = as found */
+-	uint16_t      fBlRaw[2];        /* brightness bytes of strings 0, 1 as found */
++	uint16_t      fBlRaw[2];        /* brightness bytes as found */
++	bool          wledRead16(unsigned string, uint16_t *out);
++	bool          wledWriteAndVerify(const uint16_t *want);
+ 	void          blInit(void);
+ 	bool          blStep(int dir);
+ 	bool          blSet(bool on);   /* 0242: the backlight straight to iOS's state (no ramp), retried; false: it did not take */
+@@ -617,6 +622,9 @@ AppleCLCD::start(IOService *provider)
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+ 	fScale = 0;
+ 	bool scaleGiven = PE_parse_boot_argn("bergamotafb_scale", &fScale, sizeof(fScale));
++	if (!scaleGiven && !native && bergamota_board_joyeuse() && (fLogicalW != fWidth || fLogicalH != fHeight)) {
++		fScale = 2;
++	}
+ 	if (fScale > 2 || (fLogicalW == fWidth && fLogicalH == fHeight)) {
+ 		fScale = 0;
+ 	}
+@@ -2757,38 +2765,125 @@ AppleCLCD::scanCopyPresent(BergamotaSurface *s, uint32_t id)
+ #define BERGAMOTA_WLED_STRINGS      2
+ #define BERGAMOTA_WLED_SYNC_MASK    0x0fu   /* GENMASK(max_string_count - 1, 0), WLED4: 4 */
+ 
+-static int
+-bergamota_wled_read16(unsigned string, uint16_t *out)
++/*
++ * PM6150L WLED5 (SID 5, joyeuse): modulator A/B brightness 0xd953/0xd963 (2B LE),
++ * sync 0xd965 (bit 0 = mod A, bit 1 = mod B; toggled 0 -> bit -> 0 on change).
++ */
++bool
++AppleCLCD::wledRead16(unsigned string, uint16_t *out)
+ {
+-	uint8_t lo, hi;
+-	if (bergamota_spmi_read(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_BRIGHT(string), &lo) != 0 ||
+-	    bergamota_spmi_read(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_BRIGHT(string) + 1, &hi) != 0) {
+-		return -1;
++	uint8_t lo = 0, hi = 0;
++	if (string >= fWledStrings || fWledBrtReg[string] == 0) {
++		return false;
+ 	}
+-	*out = (uint16_t)(lo | (hi << 8));
+-	return 0;
++	if (bergamota_spmi_read(fWledSid, fWledBrtReg[string], &lo) != 0 ||
++	    bergamota_spmi_read(fWledSid, fWledBrtReg[string] + 1u, &hi) != 0) {
++		return false;
++	}
++	*out = (uint16_t)(lo | ((uint16_t)hi << 8));
++	return true;
++}
++
++bool
++AppleCLCD::wledWriteAndVerify(const uint16_t *want)
++{
++	for (unsigned n = 0; n < fWledStrings; n++) {
++		uint8_t d[2] = { (uint8_t)want[n], (uint8_t)(want[n] >> 8) };
++		if (bergamota_spmi_write(fWledSid, fWledBrtReg[n], d, 2) != 0) {
++			return false;
++		}
++	}
++	if (fWled5) {
++		uint8_t sync = 0;
++		if (bergamota_spmi_read(fWledSid, fWledSyncReg, &sync) != 0) {
++			return false;
++		}
++		uint8_t clr = (uint8_t)(sync & ~0x03u);
++		uint8_t set = (uint8_t)(clr | fWledSyncMask);
++		if (bergamota_spmi_write(fWledSid, fWledSyncReg, &clr, 1) != 0 ||
++		    bergamota_spmi_write(fWledSid, fWledSyncReg, &set, 1) != 0 ||
++		    bergamota_spmi_write(fWledSid, fWledSyncReg, &clr, 1) != 0) {
++			return false;
++		}
++	} else {
++		uint8_t clr = 0, set = fWledSyncMask;
++		if (bergamota_spmi_write(fWledSid, fWledSyncReg, &clr, 1) != 0 ||
++		    bergamota_spmi_write(fWledSid, fWledSyncReg, &set, 1) != 0) {
++			return false;
++		}
++	}
++	for (unsigned n = 0; n < fWledStrings; n++) {
++		uint16_t got = 0xffff;
++		if (!wledRead16(n, &got) || got != want[n]) {
++			IOLog("BERGAMOTA FB: WLED string %u wrote 0x%04x, reads 0x%04x\n", n, want[n], got);
++			return false;
++		}
++	}
++	return true;
+ }
+ 
+ void
+ AppleCLCD::blInit(void)
+ {
+ 	uint8_t mod = 0, sync = 0;
+-	uint16_t raw[BERGAMOTA_WLED_STRINGS];
++	uint16_t raw[2] = { 0, 0 };
+ 
+ 	if (bergamota_spmi_init() != 0) {
+ 		IOLog("BERGAMOTA FB: backlight fade: SPMI not available; pixel fallback\n");
+ 		return;
+ 	}
+-	for (unsigned n = 0; n < BERGAMOTA_WLED_STRINGS; n++) {
+-		if (bergamota_wled_read16(n, &raw[n]) != 0) {
+-			IOLog("BERGAMOTA FB: backlight fade: cannot read WLED string %u brightness; pixel fallback\n", n);
++	if (bergamota_board_joyeuse()) {
++		uint8_t enA = 0, wA = 0, enB = 0, wB = 0, sinks = 0;
++		fWled5 = true;
++		fWledSid = 5;
++		fWledStrings = 1;
++		fWledSyncReg = 0xd965u;
++		(void)bergamota_spmi_read(5, 0xd846u, &mod);
++		(void)bergamota_spmi_read(5, 0xd946u, &sinks);
++		(void)bergamota_spmi_read(5, 0xd950u, &enA);
++		(void)bergamota_spmi_read(5, 0xd951u, &wA);
++		(void)bergamota_spmi_read(5, 0xd960u, &enB);
++		(void)bergamota_spmi_read(5, 0xd961u, &wB);
++		(void)bergamota_spmi_read(5, 0xd965u, &sync);
++		if ((enA & 0x80u) && wA == 0) {
++			fWledBrtReg[0] = 0xd953u;
++			fWledSyncMask = 0x01u;
++		} else if ((enB & 0x80u) && wB == 0) {
++			fWledBrtReg[0] = 0xd963u;
++			fWledSyncMask = 0x02u;
++		} else {
++			IOLog("BERGAMOTA FB: WLED5 no active 12-bit modulator (enA=%#x wA=%#x enB=%#x wB=%#x); pixel fallback\n",
++			    enA, wA, enB, wB);
++			return;
++		}
++		fWledBrtReg[1] = fWledBrtReg[0];
++		if (!wledRead16(0, &raw[0])) {
++			IOLog("BERGAMOTA FB: backlight fade: cannot read WLED5 modulator brightness; pixel fallback\n");
+ 			return;
+ 		}
++		raw[0] &= 0x0fffu;
++		raw[1] = raw[0];
++		IOLog("BERGAMOTA FB: WLED5 brightness 0x%04x, MOD_EN 0x%02x, SINKS 0x%02x, SYNC 0x%02x (syncBit 0x%x)\n",
++		    raw[0], mod, sinks, sync, fWledSyncMask);
++	} else {
++		fWled5 = false;
++		fWledSid = BERGAMOTA_WLED_SID;
++		fWledStrings = BERGAMOTA_WLED_STRINGS;
++		fWledBrtReg[0] = BERGAMOTA_WLED_BRIGHT(0);
++		fWledBrtReg[1] = BERGAMOTA_WLED_BRIGHT(1);
++		fWledSyncReg = BERGAMOTA_WLED_SYNC;
++		fWledSyncMask = BERGAMOTA_WLED_SYNC_MASK;
++		for (unsigned n = 0; n < fWledStrings; n++) {
++			if (!wledRead16(n, &raw[n])) {
++				IOLog("BERGAMOTA FB: backlight fade: cannot read WLED string %u brightness; pixel fallback\n", n);
++				return;
++			}
++		}
++		(void)bergamota_spmi_read(fWledSid, BERGAMOTA_WLED_MOD_EN, &mod);
++		(void)bergamota_spmi_read(fWledSid, fWledSyncReg, &sync);
++		IOLog("BERGAMOTA FB: WLED brightness string0 0x%04x string1 0x%04x, MOD_EN 0x%02x, SYNC 0x%02x\n",
++		    raw[0], raw[1], mod, sync);
+ 	}
+-	(void)bergamota_spmi_read(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_MOD_EN, &mod);
+-	(void)bergamota_spmi_read(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_SYNC, &sync);
+-	IOLog("BERGAMOTA FB: WLED brightness string0 0x%04x string1 0x%04x, MOD_EN 0x%02x, SYNC 0x%02x\n",
+-	    raw[0], raw[1], mod, sync);
+ 	if (((raw[0] | raw[1]) & 0xfff) == 0 || !(mod & 0x80)) {
+ 		IOLog("BERGAMOTA FB: backlight fade: WLED is off or at 0 right now; pixel fallback\n");
+ 		return;
+@@ -2865,29 +2960,21 @@ bool
+ AppleCLCD::blSet(bool on)
+ {
+ 	if (!on) {
+-		uint16_t now[BERGAMOTA_WLED_STRINGS];
+-		if (bergamota_wled_read16(0, &now[0]) == 0 && bergamota_wled_read16(1, &now[1]) == 0 &&
+-		    now[0] != 0xffff && now[1] != 0xffff && ((now[0] | now[1]) & 0xfff) != 0) {
+-			fBlRaw[0] = now[0];     /* what the panel shows now is what "on" restores */
+-			fBlRaw[1] = now[1];
++		uint16_t now[2] = { 0, 0 };
++		if (wledRead16(0, &now[0]) && (fWledStrings < 2 || wledRead16(1, &now[1]))) {
++			if (fWledStrings < 2) {
++				now[0] &= 0x0fffu;
++				now[1] = now[0];
++			}
++			if (now[0] != 0xffff && now[1] != 0xffff && ((now[0] | now[1]) & 0xfff) != 0) {
++				fBlRaw[0] = now[0];     /* what the panel shows now is what "on" restores */
++				fBlRaw[1] = now[1];
++			}
+ 		}
+ 	}
+ 	for (int attempt = 0; attempt < 3; attempt++) {
+-		bool ok = true;
+-		uint16_t want[BERGAMOTA_WLED_STRINGS];
+-		for (unsigned n = 0; n < BERGAMOTA_WLED_STRINGS && ok; n++) {
+-			want[n] = on ? fBlRaw[n] : 0;
+-			uint8_t d[2] = { (uint8_t)want[n], (uint8_t)(want[n] >> 8) };
+-			ok = bergamota_spmi_write(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_BRIGHT(n), d, 2) == 0;
+-		}
+-		uint8_t clr = 0, set = BERGAMOTA_WLED_SYNC_MASK;
+-		ok = ok && bergamota_spmi_write(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_SYNC, &clr, 1) == 0 &&
+-		    bergamota_spmi_write(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_SYNC, &set, 1) == 0;
+-		for (unsigned n = 0; n < BERGAMOTA_WLED_STRINGS && ok; n++) {
+-			uint16_t got = 0xffff;
+-			ok = bergamota_wled_read16(n, &got) == 0 && got == want[n];
+-		}
+-		if (ok) {
++		uint16_t want[2] = { on ? fBlRaw[0] : (uint16_t)0, on ? fBlRaw[1] : (uint16_t)0 };
++		if (wledWriteAndVerify(want)) {
+ 			fBlPos = on ? BERGAMOTA_FB_BL_STEPS : 0;
+ 			IOLog("BERGAMOTA FB: backlight %s (0x%04x/0x%04x)%s\n", on ? "on" : "off", want[0], want[1],
+ 			    attempt ? " after a retry" : "");
+@@ -2910,12 +2997,16 @@ AppleCLCD::blStep(int dir)
+ 			return true;
+ 		}
+ 		if (fBlPos == N) {
+-			/* a ramp starts from what the panel shows now: read, do not assume */
+-			uint16_t now[BERGAMOTA_WLED_STRINGS];
+-			if (bergamota_wled_read16(0, &now[0]) == 0 && bergamota_wled_read16(1, &now[1]) == 0 &&
+-			    ((now[0] | now[1]) & 0xfff) != 0) {
+-				fBlRaw[0] = now[0];
+-				fBlRaw[1] = now[1];
++			uint16_t now[2] = { 0, 0 };
++			if (wledRead16(0, &now[0]) && (fWledStrings < 2 || wledRead16(1, &now[1]))) {
++				if (fWledStrings < 2) {
++					now[0] &= 0x0fffu;
++					now[1] = now[0];
++				}
++				if (((now[0] | now[1]) & 0xfff) != 0) {
++					fBlRaw[0] = now[0];
++					fBlRaw[1] = now[1];
++				}
+ 			}
+ 			if (logged++ < 8) {
+ 				IOLog("BERGAMOTA FB: backlight ramp down from 0x%04x/0x%04x\n", fBlRaw[0], fBlRaw[1]);
+@@ -2928,38 +3019,17 @@ AppleCLCD::blStep(int dir)
+ 		}
+ 		fBlPos++;
+ 	}
+-	bool ok = true;
+-	uint16_t want[BERGAMOTA_WLED_STRINGS];
+-	for (unsigned n = 0; n < BERGAMOTA_WLED_STRINGS && ok; n++) {
++	uint16_t want[2] = { 0, 0 };
++	for (unsigned n = 0; n < fWledStrings; n++) {
+ 		uint32_t level = fBlPos == N ? fBlRaw[n] :
+ 		    (uint32_t)(((uint64_t)(fBlRaw[n] & 0xfff) * fBlPos * fBlPos) / (N * N));
+-		uint8_t d[2] = { (uint8_t)level, (uint8_t)(level >> 8) };
+ 		want[n] = (uint16_t)level;
+-		ok = bergamota_spmi_write(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_BRIGHT(n), d, 2) == 0;
+-	}
+-	if (ok) {
+-		uint8_t clr = 0, set = BERGAMOTA_WLED_SYNC_MASK;
+-		ok = bergamota_spmi_write(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_SYNC, &clr, 1) == 0 &&
+-		    bergamota_spmi_write(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_SYNC, &set, 1) == 0;
+-	}
+-	if (ok && (fBlPos == N - 1 || fBlPos == 1 || fBlPos == 0 || fBlPos == N)) {
+-		/* read back at both ends of a ramp: a write the PMIC (or the hypervisor) ignores must not go unnoticed */
+-		for (unsigned n = 0; n < BERGAMOTA_WLED_STRINGS; n++) {
+-			uint16_t got = 0xffff;
+-			if (bergamota_wled_read16(n, &got) != 0 || got != want[n]) {
+-				IOLog("BERGAMOTA FB: WLED string %u wrote 0x%04x, reads 0x%04x (step %u)\n", n, want[n], got, fBlPos);
+-				ok = false;
+-			}
+-		}
+ 	}
+-	if (!ok) {
+-		uint8_t clr = 0, set = BERGAMOTA_WLED_SYNC_MASK;
+-		for (unsigned n = 0; n < BERGAMOTA_WLED_STRINGS; n++) {
+-			uint8_t d[2] = { (uint8_t)fBlRaw[n], (uint8_t)(fBlRaw[n] >> 8) };
+-			(void)bergamota_spmi_write(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_BRIGHT(n), d, 2);
+-		}
+-		(void)bergamota_spmi_write(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_SYNC, &clr, 1);
+-		(void)bergamota_spmi_write(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_SYNC, &set, 1);
++	if (fWledStrings < 2) {
++		want[1] = want[0];
++	}
++	if (!wledWriteAndVerify(want)) {
++		(void)wledWriteAndVerify(fBlRaw);
+ 		fBlOK = false;
+ 		fBlPos = N;
+ 		IOLog("BERGAMOTA FB: backlight fade failed at a step; brightness written back to 0x%04x/0x%04x, pixel fallback from now on\n",
+diff --git a/iokit/Kernel/arm/hid/BergamotaHID.cpp b/iokit/Kernel/arm/hid/BergamotaHID.cpp
+index 6166d4f..f987490 100644
+--- a/iokit/Kernel/arm/hid/BergamotaHID.cpp
++++ b/iokit/Kernel/arm/hid/BergamotaHID.cpp
+@@ -21,6 +21,7 @@
+ #include <IOKit/IOTimerEventSource.h>
+ #include <libkern/c++/OSArray.h>
+ #include <pexpert/pexpert.h>
++#include "../../../../bsd/dev/bergamota_board.h"
+ #include <pexpert/device_tree.h>
+ 
+ /*
+@@ -479,7 +480,10 @@ BergamotaHIDTouch::start(IOService *provider)
+ 	fOffY = (fLogicalH - fPanelH) / 2;
+ 	/* Same mapping as AppleCLCD (bergamotafb_scale, BergamotaFramebuffer.cpp). */
+ 	fScale = 0;
+-	PE_parse_boot_argn("bergamotafb_scale", &fScale, sizeof(fScale));
++	bool scaleGiven = PE_parse_boot_argn("bergamotafb_scale", &fScale, sizeof(fScale));
++	if (!scaleGiven && !native && bergamota_board_joyeuse() && (fLogicalW != fPanelW || fLogicalH != fPanelH)) {
++		fScale = 2;
++	}
+ 	if (native || fScale > 2) {
+ 		fScale = 0;
+ 	}
+-- 
+2.43.0
+

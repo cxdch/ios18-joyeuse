@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+THEOS_BIN="$HOME/theos/toolchain/linux/iphone/bin"
+SDK="${IOS_SDK:-$ROOT/research/ios18-sdk/iPhoneOS18.7.sdk}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -sdk|--sdk) shift 2 ;;
+    --show-sdk-path) echo "$SDK"; exit 0 ;;
+    --show-sdk-version) echo "18.7"; exit 0 ;;
+    --find)
+      shift
+      case "${1:-}" in
+        clang) echo "$HERE/ios-clang" ;;
+        clang++) echo "$HERE/ios-clang++" ;;
+        ar) echo "$THEOS_BIN/ar" ;;
+        ranlib) echo "$THEOS_BIN/ranlib" ;;
+        strip) echo "$THEOS_BIN/strip" ;;
+        otool) echo "$THEOS_BIN/otool" ;;
+        install_name_tool) echo "$THEOS_BIN/install_name_tool" ;;
+        lipo) echo "$THEOS_BIN/lipo" ;;
+        *) command -v "$1" ;;
+      esac
+      exit 0
+      ;;
+    *) break ;;
+  esac
+done
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  clang) exec "$HERE/ios-clang" "$@" ;;
+  clang++) exec "$HERE/ios-clang++" "$@" ;;
+  ar) exec "$THEOS_BIN/ar" "$@" ;;
+  ranlib) exec "$THEOS_BIN/ranlib" "$@" ;;
+  strip) exec "$THEOS_BIN/strip" "$@" ;;
+  otool) exec "$THEOS_BIN/otool" "$@" ;;
+  install_name_tool) exec "$THEOS_BIN/install_name_tool" "$@" ;;
+  lipo) exec "$THEOS_BIN/lipo" "$@" ;;
+  *) exec "$cmd" "$@" ;;
+esac

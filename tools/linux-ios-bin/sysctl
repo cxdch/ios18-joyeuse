@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+if [ "${1:-}" = "-n" ] && [ "${2:-}" = "hw.ncpu" ]; then
+  exec nproc
+fi
+exec /sbin/sysctl "$@"

@@ -8,31 +8,46 @@
 #                                                                     brew install meson bison; python mako/pyyaml in a venv)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$HERE/../../.." && pwd)"
+if [ "$(uname -s)" = Linux ] && [ -d "$REPO/tools/linux-ios-bin" ]; then
+  export PATH="$REPO/tools/linux-ios-bin:$PATH"
+fi
 WORK="${GPU_EAGL_WORK:?set GPU_EAGL_WORK}"
 TAG="${MESA_TAG:-mesa-25.0.7}"
 ARCH="${ARCH:-arm64e}"
 mkdir -p "$WORK"; cd "$WORK"
-if [ ! -d venv ]; then
-  python3 -m venv venv
-  ./venv/bin/pip -q install mako pyyaml packaging setuptools meson lxml
+if [ -x "$HOME/ios-venv/bin/meson" ] && "$HOME/ios-venv/bin/python3" -c "import mako, yaml, packaging" 2>/dev/null; then
+  export PATH="$HOME/ios-venv/bin:$PATH"
+else
+  if [ ! -d venv ]; then
+    python3 -m venv venv
+    ./venv/bin/pip -q install mako pyyaml packaging setuptools meson lxml
+  fi
+  export PATH="$WORK/venv/bin:$PATH"
 fi
-export PATH="$WORK/venv/bin:$PATH"
 if [ ! -d mesa ]; then
   git clone -q --depth 1 --branch "$TAG" https://gitlab.freedesktop.org/mesa/mesa.git mesa
   git -C mesa apply "$HERE/bergamota-mesa-25.0.7.patch"
 fi
 HW="${GPU_EAGL_HW:-1}"
-SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-BISON="$(brew --prefix bison)/bin/bison"
+XCRUN="$(command -v xcrun)"
+SDK="$("$XCRUN" --sdk iphoneos --show-sdk-path)"
+if [ -z "${BISON:-}" ]; then
+  if command -v brew >/dev/null 2>&1; then
+    BISON="$(brew --prefix bison)/bin/bison"
+  else
+    BISON="$(command -v bison)"
+  fi
+fi
 CROSS="$WORK/ios-$ARCH.cross"
 cat > "$CROSS" <<EOT
 [binaries]
-c = ['xcrun','--sdk','iphoneos','clang','-arch','$ARCH']
-cpp = ['xcrun','--sdk','iphoneos','clang++','-arch','$ARCH']
-objc = ['xcrun','--sdk','iphoneos','clang','-arch','$ARCH']
-ar = ['xcrun','--sdk','iphoneos','ar']
-strip = ['xcrun','--sdk','iphoneos','strip']
-ranlib = ['xcrun','--sdk','iphoneos','ranlib']
+c = ['$XCRUN','--sdk','iphoneos','clang','-arch','$ARCH']
+cpp = ['$XCRUN','--sdk','iphoneos','clang++','-arch','$ARCH']
+objc = ['$XCRUN','--sdk','iphoneos','clang','-arch','$ARCH']
+ar = ['$XCRUN','--sdk','iphoneos','ar']
+strip = ['$XCRUN','--sdk','iphoneos','strip']
+ranlib = ['$XCRUN','--sdk','iphoneos','ranlib']
 bison = '$BISON'
 pkg-config = '$(command -v pkg-config)'
 
@@ -52,6 +67,7 @@ endian = 'little'
 
 [properties]
 needs_exe_wrapper = true
+pkg_config_libdir = '$WORK/pc'
 EOT
 if [ "$HW" = 1 ]; then
   BLD="$WORK/build-hw"
@@ -72,7 +88,7 @@ else
   BLD="$WORK/build-${ARCH/arm64e/a64e}"; DRIVERS=softpipe; EXTRA=""
 fi
 if [ ! -d "$BLD" ]; then
-  (cd mesa && meson setup "$BLD" --cross-file "$CROSS" --buildtype=release \
+  (cd mesa && meson setup "$BLD" --cross-file "$CROSS" --buildtype=release --wrap-mode=nofallback \
     -Dgallium-drivers=$DRIVERS $EXTRA -Dvulkan-drivers= -Dllvm=disabled \
     -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dplatforms= \
     -Dosmesa=true -Dopengl=true -Dgles1=enabled -Dgles2=enabled -Dshared-glapi=enabled \

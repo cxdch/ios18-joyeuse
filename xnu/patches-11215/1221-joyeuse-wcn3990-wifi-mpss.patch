@@ -1,0 +1,431 @@
+From 9352f9843105ce67227d85cbad6fb6798a2092fc Mon Sep 17 00:00:00 2001
+From: ios18-joyeuse <ios18-joyeuse@local>
+Date: Sat, 5 Dec 2026 13:56:16 +1200
+Subject: [PATCH] joyeuse: WCN3990 Wi-Fi (SMMU 0xc0, WLAN MSA/rails) and MPSS
+ PAS(4) bring-up
+
+---
+ bsd/dev/bergamota_80211.c |   2 +-
+ bsd/dev/beryllium_wlan.c  | 318 ++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 303 insertions(+), 17 deletions(-)
+
+diff --git a/bsd/dev/bergamota_80211.c b/bsd/dev/bergamota_80211.c
+index 5b1955f..781f2e0 100644
+--- a/bsd/dev/bergamota_80211.c
++++ b/bsd/dev/bergamota_80211.c
+@@ -958,7 +958,7 @@ bergamota80211_init(void)
+ 	struct ifnet_init_eparams init;
+ 	int stage = 0;
+ 
+-	if (s8.stage != 0 || !bergamota_board_beryllium()) {
++	if (s8.stage != 0 || (!bergamota_board_beryllium() && !bergamota_board_joyeuse())) {
+ 		return;
+ 	}
+ 	(void)PE_parse_boot_argn("bergamota80211", &stage, sizeof(stage));
+diff --git a/bsd/dev/beryllium_wlan.c b/bsd/dev/beryllium_wlan.c
+index 51917c9..4e1054b 100644
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -469,6 +469,22 @@ static inline uint32_t wl_vote_se(void) { return wl_is_joyeuse() ? WL_JOY_VOTE_S
+ static inline uint32_t wl_cbcr_se(void) { return wl_is_joyeuse() ? WL_JOY_CBCR_S3 : CBCR_S6; }
+ static inline uint32_t wl_rcg_se(void) { return wl_is_joyeuse() ? WL_JOY_RCG_S3 : RCG_S6; }
+ static inline unsigned wl_bt_pin0(void) { return wl_is_joyeuse() ? 38u : 45u; }
++/* Joyeuse (SM7125 / Atoll / miatoll.dts): SMEM, APCS, MPSS PAS 4, WCN3990 WLAN MSA & SMMU SIDs */
++#define WL_JOY_SMEM_PA          0x80900000u     /* smem@80900000 (2 MiB) */
++#define WL_JOY_APSS_SHARED_PA   0x17c00000u     /* qcom,atoll-apcs-hmss-global */
++#define WL_JOY_MPSS_PA          0x86000000ull   /* modem_region@86000000 (132 MiB) */
++#define WL_JOY_MPSS_SIZE        0x08400000u
++#define WL_JOY_MPSS_PAS_ID      4u              /* qcom,mss@4080000 qcom,pas-id = <4> */
++#define WL_JOY_WLFW_MSA_PA      0x93900000ull   /* wlan_fw_region@93900000 (2 MiB) */
++#define WL_JOY_WLFW_MSA_SIZE    0x00200000u
++#define WL_JOY_WLAN_SID         0xc0u           /* icnss@18800000 iommus = <&apps_smmu 0xc0 0x1> */
++static inline uint32_t wl_smem_pa(void) { return wl_is_joyeuse() ? WL_JOY_SMEM_PA : WL_SMEM_PA; }
++static inline uint32_t wl_apss_shared_pa(void) { return wl_is_joyeuse() ? WL_JOY_APSS_SHARED_PA : 0x17990000u; }
++static inline uint64_t wl_mpss_pa(void) { return wl_is_joyeuse() ? WL_JOY_MPSS_PA : 0x8e400000ull; }
++static inline uint32_t wl_mpss_size(void) { return wl_is_joyeuse() ? WL_JOY_MPSS_SIZE : 0x7800000u; }
++static inline uint64_t wl_wf_msa_pa(void) { return wl_is_joyeuse() ? WL_JOY_WLFW_MSA_PA : 0x8e300000ull; }
++static inline uint32_t wl_wf_msa_size(void) { return wl_is_joyeuse() ? WL_JOY_WLFW_MSA_SIZE : 0x100000u; }
++static inline unsigned wl_wlan_sid(void) { return wl_is_joyeuse() ? WL_JOY_WLAN_SID : 0x40u; }
+ #define GPLL0_HZ        600000000ull    /* gcc-sdm845.c gpll0 (UNVERIFIED on hw; table print checks it) */
+ #define WL_QUP0_PA      0x008c0000u     /* geniqup wrapper 0 (QUP_HW_VER_REG at +4) */
+ #define QUP_HW_VER_REG  0x004u
+@@ -663,7 +679,7 @@ wl_map(void)
+ 		wl.smmu = ml_io_map(WL_SMMU_PA, 0x1000 + 0x1000);   /* global space: SMR 0x800, S2CR 0xc00 */
+ 	}
+ 	if (!wl.smem) {
+-		wl.smem = ml_io_map(WL_SMEM_PA, WL_SMEM_SIZE);
++		wl.smem = ml_io_map(wl_smem_pa(), WL_SMEM_SIZE);
+ 	}
+ 	if (!wl.mutex) {
+ 		wl.mutex = ml_io_map(WL_MUTEX_PA, 0x4000);
+@@ -853,7 +869,7 @@ wl_dump_smmu(void)
+ 	if (nsmr == 0 || nsmr > 256 || 0xc00 + nsmr * 4 > 0x2000) {
+ 		return;
+ 	}
+-	static const unsigned sids[] = { 0x40, 0x740 };     /* WLAN (iommus 0x40 mask 1), USB1 */
++	const unsigned sids[] = { wl_wlan_sid(), 0x740 };   /* WLAN (0xc0 joyeuse / 0x40 beryllium), USB */
+ 	for (unsigned s = 0; s < sizeof(sids) / sizeof(sids[0]); s++) {
+ 		bool found = false;
+ 		for (unsigned i = 0; i < nsmr; i++) {
+@@ -955,9 +971,10 @@ wl_inventory(void)
+ 		if (!err) {
+ 			/* DT carve-outs (live DT = Linux beryllium dtsi): mpss 0x8e400000+0x7800000,
+ 			 * mba 0x96900000+0x200000, wlan msa 0x8e300000+0x100000 */
+-			printf("BERGAMOTA WLAN: MPSS image %#x..%#x vs carve-out 0x8e400000..0x95c00000: %s\n", mdt.lo, mdt.hi,
++			uint64_t mlo = wl_mpss_pa(), mhi = mlo + wl_mpss_size();
++			printf("BERGAMOTA WLAN: MPSS image %#x..%#x vs carve-out %#llx..%#llx: %s\n", mdt.lo, mdt.hi, mlo, mhi,
+ 			    mdt.relocatable ? "relocatable (loader picks the base)" :
+-			    (mdt.lo >= 0x8e400000u && mdt.hi <= 0x95c00000u) ? "fits" : "DOES NOT FIT at its fixed address");
++			    (mdt.lo >= mlo && mdt.hi <= mhi) ? "fits" : "DOES NOT FIT at its fixed address");
+ 		}
+ 		if (!fat_open(&fat, "image/mba.mbn", &cl, &size)) {
+ 			printf("BERGAMOTA WLAN: MBA %u bytes vs 2 MiB carve-out (0x96900000): %s\n", size,
+@@ -3827,19 +3844,27 @@ wf_fail(const char *why, uint16_t err)
+ 	wf.pending = 0;
+ }
+ 
+-/* the WCN3990 rails of the beryllium &wifi node, in ath10k's vreg order */
++/* the WCN3990 WLAN rails, in ath10k's vreg order */
+ static bool
+ wf_rails(void)
+ {
+-	static const struct { const char *res; unsigned mv; } r[] = {
++	static const struct { const char *res; unsigned mv; } r_be[] = {
+ 		{ "ldoa5", 800 }, { "ldoa7", 1800 }, { "ldoa17", 1304 }, { "ldoa25", 3300 }, { "ldoa23", 3300 },
+ 	};
++	static const struct { const char *res; unsigned mv; } r_joy[] = {
++		{ "ldoa9", 800 }, { "ldoc1", 1800 }, { "ldoc2", 1304 }, { "ldoc10", 3300 }, { "ldoc11", 3300 },
++	};
++	const bool joy = wl_is_joyeuse();
++	const unsigned nr = joy ? (unsigned)(sizeof(r_joy) / sizeof(r_joy[0])) :
++	    (unsigned)(sizeof(r_be) / sizeof(r_be[0]));
+ 	char log[96];
+ 	uint32_t lp = 0;
+ 	bool ok = true;
+-	for (unsigned k = 0; ok && k < sizeof(r) / sizeof(r[0]); k++) {
+-		int err = bergamota_rpmh_vreg_set(r[k].res, r[k].mv, true);
+-		lp += (uint32_t)snprintf(log + lp, sizeof(log) - lp, " %s=%d", r[k].res, err);
++	for (unsigned k = 0; ok && k < nr; k++) {
++		const char *res = joy ? r_joy[k].res : r_be[k].res;
++		unsigned mv = joy ? r_joy[k].mv : r_be[k].mv;
++		int err = bergamota_rpmh_vreg_set(res, mv, true);
++		lp += (uint32_t)snprintf(log + lp, sizeof(log) - lp, " %s=%d", res, err);
+ 		lp = MIN(lp, (uint32_t)sizeof(log) - 1);
+ 		ok = err == 0;
+ 		wl_sleep(2);
+@@ -4060,8 +4085,10 @@ static struct {
+ static bool
+ wce_prepare(void)
+ {
+-	int e0 = bergamota_smmu_map_sid(0x40), e1 = bergamota_smmu_map_sid(0x41);
+-	printf("BERGAMOTA IPC: wce: apps_smmu WLAN streams 0x40 -> %d, 0x41 -> %d (0 = identity bank)\n", e0, e1);
++	unsigned sid0 = wl_wlan_sid();
++	int e0 = bergamota_smmu_map_sid(sid0), e1 = bergamota_smmu_map_sid(sid0 + 1u);
++	printf("BERGAMOTA IPC: wce: apps_smmu WLAN streams %#x -> %d, %#x -> %d (0 = identity bank)\n",
++	    sid0, e0, sid0 + 1u, e1);
+ 	if (e0 || e1) {
+ 		return false;
+ 	}
+@@ -5362,8 +5389,8 @@ wf_rx(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
+ 			wf.state = WS_READY;
+ 		} else {
+ 			uint8_t *b = wf.buf;
+-			uint32_t n = 7, size = WLFW_MSA_SIZE;
+-			uint64_t pa = WLFW_MSA_PA;
++			uint32_t n = 7, size = wl_wf_msa_size();
++			uint64_t pa = wl_wf_msa_pa();
+ 			wf_tlv(b, &n, 0x01, &pa, 8);
+ 			wf_tlv(b, &n, 0x02, &size, 4);
+ 			wf_request(WF_MSA_INFO, b, n, WS_MSA_INFO);
+@@ -5384,8 +5411,10 @@ wf_rx(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
+ 			printf("BERGAMOTA IPC: wlfw: msa region %u: %#llx + %#x secure %u\n", k, wf.reg[k].addr, wf.reg[k].size,
+ 			    wf.reg[k].secure);
+ 			ipc_note(" wlfw msa %#llx+%#x/%u;", wf.reg[k].addr, wf.reg[k].size, wf.reg[k].secure);
+-			if (wf.reg[k].size == 0 || wf.reg[k].size > WLFW_MSA_SIZE || wf.reg[k].addr < WLFW_MSA_PA ||
+-			    wf.reg[k].addr - WLFW_MSA_PA > WLFW_MSA_SIZE - wf.reg[k].size) {
++			uint64_t msa_pa = wl_wf_msa_pa();
++			uint32_t msa_sz = wl_wf_msa_size();
++			if (wf.reg[k].size == 0 || wf.reg[k].size > msa_sz || wf.reg[k].addr < msa_pa ||
++			    wf.reg[k].addr - msa_pa > msa_sz - wf.reg[k].size) {
+ 				wf_fail("msa region out of range", 0);
+ 				return;
+ 			}
+@@ -7516,7 +7545,7 @@ ms_mpss(unsigned hold_s, bool rmtfs)
+ {
+ 	bool ready = false;
+ 	if (!wl.smem) {
+-		wl.smem = ml_io_map(WL_SMEM_PA, WL_SMEM_SIZE);
++		wl.smem = ml_io_map(wl_smem_pa(), WL_SMEM_SIZE);
+ 	}
+ 	if (!ms_step(9, "SMP2P outbound item 428 + modem doorbell (first SMEM write)") || !ms_smp2p_out_setup()) {
+ 		goto done;
+@@ -7582,9 +7611,266 @@ wl_gate(const char *name)
+ 	return v;
+ }
+ 
++/*
++ * Joyeuse (SM7125 / Atoll / SC7180): MPSS boots via TrustZone PAS (PAS ID 4,
++ * qcom,sc7180-mpss-pas / qcom,pil-tz-generic) into modem_region@86000000 (132 MiB)
++ * instead of SDM845's MBA + QDSP6 reset path. Shares ms_mdt_prepare(), AOSS QMP,
++ * RPMh ARC proxy votes, SMP2P item 428/435, and GLINK/QRTR/RMTFS/WLFW/WCE/802.11.
++ */
++static bool
++ms_pas_call(const char *name, uint32_t cmd, uint32_t arginfo, uint64_t a1, uint64_t a2, uint64_t *result)
++{
++	struct ms_scm r;
++	const struct ms_scm in = { { 0x42000200ull | cmd, arginfo, WL_JOY_MPSS_PAS_ID, a1, a2, 0, 0 } };
++	printf("BERGAMOTA MSS: PAS(4) %s fn=%#llx info=%#x args=%llu/%#llx/%#llx\n",
++	    name, in.a[0], arginfo, in.a[2], a1, a2);
++	bergamota_log_sync();
++	__asm__ volatile ("dsb sy" ::: "memory");
++	bool done = ms_scm_call(&in, &r);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	printf("BERGAMOTA MSS: PAS(4) %s completed=%u status=%d result=%d\n",
++	    name, done, (int32_t)r.a[0], (int32_t)r.a[1]);
++	bergamota_log_sync();
++	if (result) {
++		*result = r.a[1];
++	}
++	return done && (int32_t)r.a[0] == 0;
++}
++
++static bool
++ms_joyeuse_copy_segments(uint64_t *mem_size_out)
++{
++	struct elf32_ehdr eh;
++	memcpy(&eh, ms_mdt, sizeof(eh));
++	uint32_t min_addr = ~0u, max_addr = 0;
++	bool relocate = false;
++	for (uint32_t i = 0; i < eh.e_phnum; i++) {
++		struct elf32_phdr ph;
++		ms_phdr(i, &ph);
++		if (ms_phdr_valid(&ph)) {
++			relocate |= (ph.p_flags & MDT_RELOCATABLE) != 0;
++			min_addr = MIN(min_addr, ph.p_paddr);
++			if (ph.p_paddr + ph.p_memsz > max_addr) {
++				max_addr = ph.p_paddr + ph.p_memsz;
++			}
++		}
++	}
++	if (min_addr == ~0u || max_addr <= min_addr) {
++		printf("BERGAMOTA MSS: joyeuse modem.mdt has no valid loadable segment\n");
++		return false;
++	}
++	uint64_t mem_size = round_page_64(max_addr) - min_addr;
++	if (mem_size > WL_JOY_MPSS_SIZE) {
++		printf("BERGAMOTA MSS: joyeuse MPSS span %#llx exceeds %#x\n", mem_size, WL_JOY_MPSS_SIZE);
++		return false;
++	}
++	if (mem_size_out) {
++		*mem_size_out = mem_size;
++	}
++	if (!ms_pas_call("MEM_SETUP", 2, 3, WL_JOY_MPSS_PA, mem_size, NULL)) {
++		return false;
++	}
++	uint64_t reloc = relocate ? min_addr : WL_JOY_MPSS_PA;
++	const uint32_t chunk_size = 0x100000u;
++	uint8_t *chunk = kalloc_data(chunk_size, Z_WAITOK);
++	if (chunk == NULL) {
++		return false;
++	}
++	bool ok = false;
++	uint32_t total = 0;
++	for (uint32_t i = 0; i < eh.e_phnum; i++) {
++		struct elf32_phdr ph;
++		ms_phdr(i, &ph);
++		if (!ms_phdr_valid(&ph)) {
++			continue;
++		}
++		int64_t off = (int64_t)ph.p_paddr - (int64_t)reloc;
++		if (off < 0 || (uint64_t)off + ph.p_memsz > WL_JOY_MPSS_SIZE || ph.p_filesz > ph.p_memsz) {
++			printf("BERGAMOTA MSS: joyeuse seg %u outside carve-out\n", i);
++			goto done;
++		}
++		uint64_t pa = WL_JOY_MPSS_PA + (uint64_t)off;
++		uint64_t base = trunc_page_64(pa), len = round_page_64(pa + ph.p_memsz) - base;
++		vm_offset_t va = ml_io_map_unmappable(base, len, VM_WIMG_WCOMB);
++		if (!va) {
++			printf("BERGAMOTA MSS: joyeuse seg %u mapping failed\n", i);
++			goto done;
++		}
++		uint8_t *ptr = (uint8_t *)(va + (pa - base));
++		char path[24] = "modem.mdt";
++		bool seg_ok = true;
++		if (ph.p_filesz && ph.p_offset < ms_mdt_len) {
++			if ((uint64_t)ph.p_offset + ph.p_filesz > ms_mdt_len) {
++				seg_ok = false;
++			} else {
++				memcpy(ptr, ms_mdt + ph.p_offset, ph.p_filesz);
++			}
++		} else if (ph.p_filesz) {
++			uint32_t scl = 0, ssize = 0;
++			if (ms_seg_open(i, &scl, &ssize, path) || ssize != ph.p_filesz) {
++				seg_ok = false;
++			}
++			for (uint32_t o = 0; seg_ok && o < ph.p_filesz; o += chunk_size) {
++				uint32_t n = MIN(chunk_size, ph.p_filesz - o);
++				if (fat_read_chain(&ms_fat, scl, o, chunk, n)) {
++					seg_ok = false;
++					break;
++				}
++				memcpy(ptr + o, chunk, n);
++			}
++		}
++		if (seg_ok && ph.p_memsz > ph.p_filesz) {
++			ms_zero_nc(ptr + ph.p_filesz, ph.p_memsz - ph.p_filesz);
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		ml_io_unmap(va, len);
++		if (!seg_ok) {
++			printf("BERGAMOTA MSS: joyeuse failed loading seg %u from %s\n", i, path);
++			goto done;
++		}
++		total += ph.p_memsz;
++	}
++	printf("BERGAMOTA MSS: joyeuse PAS segments loaded (%u KiB)\n", total >> 10);
++	ok = true;
++done:
++	kfree_data(chunk, chunk_size);
++	return ok;
++}
++
++static void
++wl_mss_joyeuse(void)
++{
++	int gate = wl_gate("bergamotamss");
++	int keep = wl_gate("bergamotamsskeep");
++	int mpss = wl_gate("bergamotampss");
++	(void)PE_parse_boot_argn("bergamotamssstep", &ms_step_max, sizeof(ms_step_max));
++	if (gate != 1) {
++		printf("BERGAMOTA MSS: joyeuse stage 4 needs bergamotamss=1 (PAS 4): not run\n");
++		return;
++	}
++	bool qmp_on = false, pas_init = false, pas_auth = false, ready = false;
++	bool arc_on[3] = { false, false, false };
++	static const char *const arc_res[3] = { "cx.lvl", "mx.lvl", "mss.lvl" };
++
++	printf("BERGAMOTA MSS: joyeuse PAS(4) modem bring-up (mpss=%d keep=%d)\n", mpss, keep);
++	if (!ms_step(1, "map AOSS QMP, APCS IPC, SMEM")) {
++		return;
++	}
++	ms.qmp = ml_io_map(MSS_QMP_PA, 0x1000);
++	ms.ipc = ml_io_map(wl_apss_shared_pa(), 0x1000);
++	if (!wl.smem) {
++		wl.smem = ml_io_map(wl_smem_pa(), WL_SMEM_SIZE);
++	}
++	if (!ms.qmp || !ms.ipc || !wl.smem) {
++		printf("BERGAMOTA MSS: joyeuse MMIO mapping failed\n");
++		return;
++	}
++	if (!ms_step(2, "read modem.mdt and build metadata")) {
++		return;
++	}
++	if (!ms_mdt_prepare()) {
++		goto out;
++	}
++	uint64_t sup = 0;
++	(void)ms_pas_call("IS_SUPPORTED", 7, 1, 0, 0, &sup);
++	if (!ms_step(3, "AOSS QMP load_state modem on")) {
++		goto out;
++	}
++	if ((!ms.qmp_open && !ms_qmp_open()) ||
++	    !ms_qmp_send("{class: image, res: load_state, name: modem, val: on}")) {
++		goto out;
++	}
++	qmp_on = true;
++	if (!ms_step(4, "RPMh ARC proxy votes cx/mx/mss")) {
++		goto out;
++	}
++	for (unsigned i = 0; i < 3; i++) {
++		int err = bergamota_rpmh_arc_vote(arc_res[i], true);
++		printf("BERGAMOTA MSS: joyeuse ARC %s max -> %d\n", arc_res[i], err);
++		if (err != 0) {
++			goto out;
++		}
++		arc_on[i] = true;
++	}
++	if (!ms_step(5, "SMP2P outbound item 428 + modem doorbell")) {
++		goto out;
++	}
++	if (!ms_smp2p_out_setup()) {
++		goto out;
++	}
++	if (mpss != 1) {
++		printf("BERGAMOTA MSS: joyeuse MPSS not booted (bergamotampss=1 loads & authenticates PAS 4)\n");
++		goto out;
++	}
++	if (!ms_step(6, "PAS(4) INIT_IMAGE + MEM_SETUP + segment copy")) {
++		goto out;
++	}
++	uint64_t meta_pa = 0;
++	void *meta = ms_dma_alloc(ms_meta_len, &meta_pa);
++	if (!meta) {
++		printf("BERGAMOTA MSS: joyeuse metadata DMA alloc failed\n");
++		goto out;
++	}
++	memcpy(meta, ms_meta, ms_meta_len);
++	bergamota_dma_sync_va(meta, round_page(ms_meta_len));
++	pas_init = true;
++	if (!ms_pas_call("INIT_IMAGE", 1, 0x82, meta_pa, 0, NULL)) {
++		goto out;
++	}
++	uint64_t span = 0;
++	if (!ms_joyeuse_copy_segments(&span)) {
++		goto out;
++	}
++	if (!ms_step(7, "PAS(4) AUTH_AND_RESET")) {
++		goto out;
++	}
++	pas_auth = true;
++	if (!ms_pas_call("AUTH_AND_RESET", 5, 1, 0, 0, NULL)) {
++		goto out;
++	}
++	unsigned hold = 15;
++	(void)PE_parse_boot_argn("bergamotampsshold", &hold, sizeof(hold));
++	int rmtfs = wl_gate("bergamotarmtfs");
++	ready = ms_mpss_watch(rmtfs == 1 ? 5 : (wl.service ? 0 : MIN(MAX(hold, 1u), 600u)), rmtfs == 1);
++	ms.mpss_running = ready;
++	if (ready && rmtfs == 1) {
++		if (ms_step(8, "rmtfs + GLINK + QRTR + WLFW/WCE/802.11") && ms_ipc_setup()) {
++			ready = ms_ipc_run(wl.service ? 0 : MIN(MAX(hold, 1u), 600u));
++			ms.mpss_running = ready;
++		}
++	}
++out:
++	bergamota_log_sync();
++	if (!(keep && ready)) {
++		if (pas_auth || pas_init) {
++			(void)ms_pas_call("SHUTDOWN", 6, 1, 0, 0, NULL);
++		}
++		for (int i = 2; i >= 0; i--) {
++			if (arc_on[i]) {
++				(void)bergamota_rpmh_arc_vote(arc_res[i], false);
++			}
++		}
++		if (qmp_on) {
++			(void)ms_qmp_send("{class: image, res: load_state, name: modem, val: off}");
++		}
++	}
++	if (ms_mdt) {
++		kfree_data(ms_mdt, ms_mdt_len);
++		ms_mdt = NULL;
++	}
++	if (ms_meta) {
++		kfree_data(ms_meta, ms_meta_len);
++		ms_meta = NULL;
++	}
++}
++
+ static void
+ wl_mss(void)
+ {
++	if (wl_is_joyeuse()) {
++		wl_mss_joyeuse();
++		return;
++	}
+ 	int gate = 0, keep = 0, mpss = 0;
+ 	uint32_t mba_len = 0;
+ 	void *mba = NULL;
+-- 
+2.43.0
+

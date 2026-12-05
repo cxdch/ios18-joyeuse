@@ -10,6 +10,9 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
+if [ "$(uname -s)" = Linux ] && [ -d "$REPO/tools/linux-ios-bin" ]; then
+  export PATH="$REPO/tools/linux-ios-bin:$PATH"
+fi
 WORK="${GPU_EAGL_WORK:?set GPU_EAGL_WORK}"
 OUT="${1:-$REPO/research/bergamota-gl}"
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
@@ -23,4 +26,4 @@ cp "$TMP/inj/libOSMesa.8.dylib" "$TMP/inj/libdrm.2.dylib" "$OUT/"
 for f in bgl-launch OpenGLES.framework/OpenGLES libOSMesa.8.dylib libdrm.2.dylib; do
   python3 -I "$REPO/tools/renegade/pacstrip.py" --sign "$OUT/$f" >/dev/null
 done
-(cd "$OUT" && shasum -a 256 bgl-launch OpenGLES.framework/OpenGLES libOSMesa.8.dylib libdrm.2.dylib > MANIFEST.sha256 && cat MANIFEST.sha256 && ls -l bgl-launch OpenGLES.framework/OpenGLES libOSMesa.8.dylib libdrm.2.dylib)
+(cd "$OUT" && $(command -v shasum >/dev/null 2>&1 && echo "shasum -a 256" || echo sha256sum) bgl-launch OpenGLES.framework/OpenGLES libOSMesa.8.dylib libdrm.2.dylib > MANIFEST.sha256 && cat MANIFEST.sha256 && ls -l bgl-launch OpenGLES.framework/OpenGLES libOSMesa.8.dylib libdrm.2.dylib)

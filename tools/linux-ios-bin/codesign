@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+LDID="${LDID:-$HOME/theos/toolchain/linux/iphone/bin/ldid}"
+ENTS=""
+TARGETS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -s|--sign) shift 2 ;;
+    -f|--force|--preserve-metadata=*) shift ;;
+    --entitlements) ENTS="$2"; shift 2 ;;
+    --entitlements=*) ENTS="${1#*=}"; shift ;;
+    -*) shift ;;
+    *) TARGETS+=("$1"); shift ;;
+  esac
+done
+for t in "${TARGETS[@]}"; do
+  if [ -n "$ENTS" ]; then
+    "$LDID" "-S$ENTS" "$t"
+  else
+    "$LDID" -S "$t"
+  fi
+done

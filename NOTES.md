@@ -139,3 +139,27 @@ Research outputs (ignored by git, under `research/`, and `xnu/out-*/`):
 - 2026-12-02: touch patch `0220-joyeuse-ft8756-touch.patch` (11886 lines) built: new `bsd/dev/bergamota_touch_fts.c` (self-contained FT8756 bit-bang SPI qup15 gpio53-56 WEST, FTS protocol, embedded huaxing FW, per-finger HID via `bergamota_hid_touch`) plus 4 hooks in `bergamota_touch.c` (kind `TOUCH_FT8756SPI`, probe gated on `xiaomi,joyeuse`, name in the selected line, poll branch) and the `bsd/conf/files` entry. Patch applies cleanly to the reconstructed tree; `conf/files` hunk validated standalone. Pushed for CI.
 - 2026-12-02: FT8756 TOUCH WORKS on our own kernel (`enxerto/out/enxerto-boot-touch.img`, kernel from CI run 46840539139 + XR ADT, `bergamotausb=2`, XR canvas 828x1792). The live log only caught maps 0-5 failing (the 64K ring rotated before the host stream), but the user confirms full touch. So the self-contained port (patch 0220: bit-bang SPI qup15 gpio53-56, FTS protocol, embedded huaxing FW, HID) is functional on joyeuse. This is the fast Bergamota kernel + working touch ("best of both worlds"); the display stays the XR canvas (UI smaller than the 1080x2400 panel).
 - 2026-12-02: next display test idea (no stretch): ADT identity D22AP, `--display-scale 3 --points 360x800` -> canvas 1080x2400 == panel (1:1 copy, no crop/scale), `bergamotafb_scale=0`. Risk: 360x800@3x is not a real iPhone; the rdar may return. Alternative: keep XR canvas (works, fast) and fix the Bergamota fb copy for the 1125x2436 canvas (the D22 @3x attempt did not present: swaps=3, screen stayed on Enxerto's Apple logo).
+
+## Milestone Update (2026-12-05 — Joyeuse SM7125 Full Bring-Up Integration)
+
+### Completed (Verified Locally)
+- **Enxerto (`BOARD=joyeuse`)**: SM7125 QUSB2 PHY `0x88e3000`, PM6150/PM6150L SPMI, built-in `oem sweetlog` + `get_staged` log extraction; 0 ABS64 relocs; `fastboot_test` 519/519 checks, 0 failures.
+- **Heartwood XNU (`xnu/patches-11215/1200..1222`)**: 9 new patches on top of unmodified upstream `0003..1157`:
+  - `1200`: board helpers, arm64 DYLD/AMFI policy, IMEM/WDT/poweroff, USB net & SMMU
+  - `1201`: 2x fullscreen display/touch scaling, PM6150/PM6150L SPMI, WLED5 backlight
+  - `1202`: keys, PM6150 RTC, QG OCV battery model, SMB5 charger watchdog pet
+  - `1203`: SM7125 OSM cpufreq (6x A55 + 2x A76) and PMIC5 RPMh allow-lists
+  - `1204`: AW8624 haptics on shared I2C4 (TLMM WEST GPIO 115/116) + PM6150L torch probe
+  - `1210`: Adreno 618 (`0x06010800`), GMU (`a618_gmu.bin`), GBIF, LLCC, cmd-db locator, `a615_zap`, IOKit `BergamotaGPUChipID`
+  - `1220`: WCN3990 BT UART SE3 (`0x88c000`), TLMM SOUTH GPIOs 38..41, GCC vote `0x52008`, PMIC5 rails
+  - `1221`: WCN3990 Wi-Fi (SMMU `0xc0`/`0xc1`, `wlan_fw_region@93900000`, PMIC5 rails), MPSS TrustZone PAS(4) (`modem_region@86000000`), `bergamota_80211` gate
+  - `1222`: TI TAS2562 SmartPA (`0x4c` on shared I2C4, reset GPIO 51, IRQ GPIO 33, `/dev/bergamota-audio`, `kern.bergamota_audio`)
+  - All 19 touched XNU source files compile-checked cleanly via `tools/xnu-cc.py` (0/19 failures) and verified via clean `git am --3way` onto `joyeuse-base`.
+- **Userspace Graphics (Linux/WSL2 arm64e cross-build)**:
+  - `gpu/freedreno-bergamota/` + `gpu/eagl/`: dynamic `BergamotaGPUChipID` `libdrm.2.dylib`, Mesa 25.0.7 Freedreno `libOSMesa.8.dylib`, `OpenGLES.framework/OpenGLES`, `bgl-launch` — all `ARM64 E USR00`, PAC-stripped, signed, 4/4 `fixupcheck.py` passing.
+  - `gpu/metal/` (MIT Chlorophyll): host `air2nir` + `ir3_compiler` verified on iOS 18.7.12 QuartzCore `default.metallib` (`--chip 0x06010800`: 178 read, 168/178 translated & ir3-compiled, 119/119 fragment, 41/41 vertex); iOS `libbgair.dylib`, `Chlorophyll.bundle`, `bgmtl-inject.dylib` all `ARM64 E USR00`, PAC-stripped, signed, 6/6 `fixupcheck.py` passing.
+  - `tools/build-crimson-turnip.sh`: optional out-of-tree builder for Crimson + Mesa 26.2.5 Turnip into gitignored `research/crimson-build/`.
+- **Repo Integrity**: `tools/validate-repo.py` passes (301 patches, 49 Python tools, 20 shell scripts); zero proprietary blobs, SSH keys, or GPL/LGPL files tracked.
+
+### Untested on Device (Pending Manual Fastboot Flashing)
+- All kernel/userspace bring-up paths are compile- and host-verified only; on-device hardware behavior must be verified manually via `fastboot boot` starting with `enxerto-boot-joyeuse-safe.img`.

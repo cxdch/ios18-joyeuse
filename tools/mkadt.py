@@ -77,7 +77,12 @@ BOARDS = {
         # 'xiaomi,sweet' stays: BergamotaPlatformExpert matches it
         compat=['xiaomi,joyeuse', 'xiaomi,sweet', 'qcom,sm7125'],
         # 0-5 Cortex-A55, 6-7 Cortex-A76 (as sweet)
-        cpu_compat='qcom,kryo470', big_from=6, freqs=(1804800000, 2304000000)),
+        cpu_compat='qcom,kryo470', big_from=6, freqs=(1804800000, 2304000000),
+        chosen_extra=[
+            ('mac-address-wifi0', bytes([0x02, 0x00, 0x5e, 0x77, 0xe0, 0x02])),
+            ('mac-address-bluetooth0', BT_MAC),
+        ],
+        bluetooth=True),
 }
 
 BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
@@ -177,9 +182,10 @@ def build(seed=None, qemu=False, highmem=False, board='sweet', display_scale=3, 
     fb_w, fb_h = b['fb_wh']
     if lowpool is not None:
         lp_base, lp_size = lowpool
-        if board != 'beryllium' or qemu:
-            raise SystemExit('--lowpool: Poco F1 only (--board beryllium, not --qemu)')
-        if lp_base < LOWPOOL_MIN or lp_base + lp_size > LOWPOOL_MAX or lp_base & 0x3fff or lp_size & 0x3fff:
+        if board not in ('beryllium', 'joyeuse') or qemu:
+            raise SystemExit('--lowpool: beryllium or joyeuse only (not --qemu)')
+        lp_min = 0xa0000000 if board == 'joyeuse' else LOWPOOL_MIN
+        if lp_base < lp_min or lp_base + lp_size > LOWPOOL_MAX or lp_base & 0x3fff or lp_size & 0x3fff:
             raise SystemExit(f'--lowpool {lp_base:#x}:{lp_size:#x}: must be 16K aligned inside {LOWPOOL_MIN:#x}..{LOWPOOL_MAX:#x}')
         if lp_base < phys_base + mem_size and phys_base < lp_base + lp_size:
             raise SystemExit(f'--lowpool {lp_base:#x}:{lp_size:#x} overlaps the kernel RAM {phys_base:#x}+{mem_size:#x}')
@@ -359,10 +365,13 @@ def build(seed=None, qemu=False, highmem=False, board='sweet', display_scale=3, 
 
 if __name__ == '__main__':
     board = sys.argv[sys.argv.index('--board') + 1] if '--board' in sys.argv else 'sweet'
-    scale = int(sys.argv[sys.argv.index('--display-scale') + 1]) if '--display-scale' in sys.argv else 3
-    points = tuple(int(v) for v in sys.argv[sys.argv.index('--points') + 1].split('x')) if '--points' in sys.argv else (375, 812)
+    def_scale = 2 if board == 'joyeuse' else 3
+    def_points = (414, 896) if board == 'joyeuse' else (375, 812)
+    def_ident = 'n841ap' if board == 'joyeuse' else 'd22ap'
+    scale = int(sys.argv[sys.argv.index('--display-scale') + 1]) if '--display-scale' in sys.argv else def_scale
+    points = tuple(int(v) for v in sys.argv[sys.argv.index('--points') + 1].split('x')) if '--points' in sys.argv else def_points
     lowpool = parse_lowpool(sys.argv[sys.argv.index('--lowpool') + 1]) if '--lowpool' in sys.argv else None
-    identity = sys.argv[sys.argv.index('--identity') + 1] if '--identity' in sys.argv else 'd22ap'
+    identity = sys.argv[sys.argv.index('--identity') + 1] if '--identity' in sys.argv else def_ident
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, board=board, display_scale=scale, points=points,
                  lowpool=lowpool, identity=identity)
     blob = adt.serialize(root)

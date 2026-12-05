@@ -22,6 +22,7 @@
  * Turnip (Vulkan) also runs over it: syncobjs are emulated on the kernel's fences and drmGetDevices2 names one device (below).
  * Mesa configuration: gpu/freedreno-bergamota/README.md.
  */
+#include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -54,6 +55,7 @@ typedef struct _drmVersion {
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static io_connect_t g_conn;
+static uint32_t g_chip_id = 0x06030001u;
 static dev_t g_null_rdev;
 static int g_trace;
 static int g_slow_fd = -1;      /* /private/var/tmp/drm-slow.log, when it exists: kernel calls that took 3 ms or more */
@@ -212,6 +214,16 @@ connect_once(void)
 		bolog_open();
 		io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(BERGAMOTA_GPU_SERVICE_NAME));
 		if (svc != IO_OBJECT_NULL) {
+			CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, CFSTR("BergamotaGPUChipID"), kCFAllocatorDefault, 0);
+			if (prop != NULL) {
+				if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+					int64_t cid = 0;
+					if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt64Type, &cid) && cid > 0) {
+						g_chip_id = (uint32_t)cid;
+					}
+				}
+				CFRelease(prop);
+			}
 			if (IOServiceOpen(svc, mach_task_self(), 0, &g_conn) != KERN_SUCCESS) {
 				g_conn = IO_OBJECT_NULL;
 			}
@@ -453,7 +465,7 @@ drmGetVersion(int fd)
 	v->name_len = 3;
 	v->date = strdup("20261023");
 	v->date_len = 8;
-	v->desc = strdup("Heartwood BergamotaAdreno630");
+	v->desc = strdup(g_chip_id == 0x06010800u ? "Heartwood BergamotaAdreno618" : "Heartwood BergamotaAdreno630");
 	v->desc_len = (int)strlen(v->desc);
 	return v;
 }
@@ -972,6 +984,7 @@ bergamota_device(void)
 		drmPlatformBusInfo bus;
 		drmPlatformDeviceInfo info;
 		char *compat[2];
+		char compat_str[32];
 	} *b = calloc(1, sizeof(*b));
 	if (!b) {
 		return NULL;
@@ -983,7 +996,15 @@ bergamota_device(void)
 	b->dev.available_nodes = 1 << DRM_NODE_RENDER;
 	b->dev.bustype = DRM_BUS_PLATFORM;
 	snprintf(b->bus.fullname, sizeof(b->bus.fullname), "/soc/gpu@5000000");
-	b->compat[0] = "qcom,adreno-630.2";
+	if (g_chip_id == 0x06010800u) {
+		snprintf(b->compat_str, sizeof(b->compat_str), "qcom,adreno-618.0");
+	} else if (g_chip_id == 0x06030001u) {
+		snprintf(b->compat_str, sizeof(b->compat_str), "qcom,adreno-630.2");
+	} else {
+		snprintf(b->compat_str, sizeof(b->compat_str), "qcom,adreno-%u%u%u.%u",
+		    (g_chip_id >> 24) & 0xffu, (g_chip_id >> 16) & 0xffu, (g_chip_id >> 8) & 0xffu, g_chip_id & 0xffu);
+	}
+	b->compat[0] = b->compat_str;
 	b->info.compatible = b->compat;
 	b->dev.businfo.platform = &b->bus;
 	b->dev.deviceinfo.platform = &b->info;

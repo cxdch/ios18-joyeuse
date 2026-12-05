@@ -73,6 +73,7 @@ const struct stor_part *stor_find(struct stor *s, const char *name, const char *
 
 /* off/len multiples of STOR_BLK, inside the partition. */
 const char *stor_write(struct stor *s, const struct stor_part *p, uint64_t off, const uint8_t *src, uint64_t len);
+const char *stor_read(struct stor *s, const struct stor_part *p, uint64_t off, uint8_t *dst, uint64_t len);
 const char *stor_fill(struct stor *s, const struct stor_part *p, uint64_t off, uint64_t len, uint32_t pattern);
 /* Whole partition: UNMAP, falling back to zeroing for partitions <= 1 GiB. */
 const char *stor_erase(struct stor *s, const struct stor_part *p);

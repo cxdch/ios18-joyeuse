@@ -591,6 +591,39 @@ static int fb_upload(struct fb *fb)
 	return 0;
 }
 
+/*
+ * oem sweetlog
+ * Stages the last 1025 * 4096 bytes (4,198,400 bytes) of userdata into dl_buf for `fastboot get_staged`.
+ * Replaces needing a separate recovery image to read the kernel SWEETLOG ring.
+ */
+static void fb_oem_sweetlog(struct fb *fb)
+{
+	const struct fb_platform *p = fb->p;
+	uint64_t psize = 0, len = 1025ULL * 4096ULL, off;
+	const char *e;
+
+	if (!p->part_info || !p->part_read) {
+		fb_resp(fb, "FAIL", "no storage");
+		return;
+	}
+	if ((e = p->part_info(p->ctx, "userdata", &psize))) {
+		fb_resp(fb, "FAIL", e);
+		return;
+	}
+	if (psize < len || len > p->dl_max) {
+		fb_resp(fb, "FAIL", "userdata too small or buffer too small");
+		return;
+	}
+	off = psize - len;
+	fb->dl_len = fb->staged_len = 0;
+	if ((e = p->part_read(p->ctx, "userdata", off, p->dl_buf, len))) {
+		fb_resp(fb, "FAIL", e);
+		return;
+	}
+	fb->staged_len = len;
+	fb_resp(fb, "OKAY", "staged 1025 blocks");
+}
+
 static void fb_oem(struct fb *fb, const char *a)
 {
 	if (fb_starts(a, "hash:")) {
@@ -616,6 +649,8 @@ static void fb_oem(struct fb *fb, const char *a)
 		if (fb->p->set_ufs_depth)
 			fb->p->set_ufs_depth(fb->p->ctx, a[5] - '0');
 		fb_resp(fb, "OKAY", "");
+	} else if (fb_eq(a, "sweetlog")) {
+		fb_oem_sweetlog(fb);
 	} else if (fb_eq(a, "gpt")) {
 		if (fb->p->gpt_info)
 			fb->p->gpt_info(fb->p->ctx, fb);

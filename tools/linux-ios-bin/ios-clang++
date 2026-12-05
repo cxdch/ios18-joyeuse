@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+exec env IOS_CLANG_BIN=clang++-18 "$(dirname "$0")/ios-clang" "$@"

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+LD64="${IOS_LD64:-$HOME/theos/toolchain/linux/iphone/bin/ld}"
+PATCH="$HERE/patch-arm64e-abi.py"
+
+FILES=()
+i=0
+argv=("$@")
+n=${#argv[@]}
+while [ $i -lt $n ]; do
+  a="${argv[$i]}"
+  if [ "$a" = "-filelist" ] && [ $((i + 1)) -lt $n ]; then
+    i=$((i + 1))
+    fl="${argv[$i]}"
+    if [ -f "$fl" ]; then
+      while IFS= read -r line; do
+        [ -f "$line" ] && FILES+=("$line")
+      done < "$fl"
+    fi
+  elif [ -f "$a" ]; then
+    case "$a" in
+      *.o|*.a|*.lo|/tmp/*) FILES+=("$a") ;;
+    esac
+  fi
+  i=$((i + 1))
+done
+
+if [ ${#FILES[@]} -gt 0 ]; then
+  python3 "$PATCH" "${FILES[@]}"
+fi
+exec "$LD64" "$@"

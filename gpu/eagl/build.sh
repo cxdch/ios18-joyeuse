@@ -4,6 +4,10 @@
 #   build.sh [OUT]      OUT defaults to $GPU_EAGL_WORK/out; needs $GPU_EAGL_WORK/build-a64e or build-hw (see mesa/build-mesa.sh)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$HERE/../.." && pwd)"
+if [ "$(uname -s)" = Linux ] && [ -d "$REPO/tools/linux-ios-bin" ]; then
+  export PATH="$REPO/tools/linux-ios-bin:$PATH"
+fi
 WORK="${GPU_EAGL_WORK:?set GPU_EAGL_WORK to the scratch dir that holds mesa/ and build-a64e/}"
 ARCH="${ARCH:-arm64e}"
 MESA_SRC="$WORK/mesa"

@@ -1,20 +1,24 @@
 ios18-joyeuse
 
-iOS 18.7.12 (iPhone XR userland) on the Xiaomi Redmi Note 9 Pro (joyeuse, miatoll family, Qualcomm SM7125).
-Base: a snapshot of ry-diffusion/Bergamota at 11bca72 (commit 8876b2d here), itself a fork of dipa-studio/ios-sweet.
+iOS 18.7.12 (22H390, iPhone XR / iPhone11,8 / n841ap userland) on the Xiaomi Redmi Note 9 Pro
+(joyeuse, miatoll family, Qualcomm SM7125 / Snapdragon 720G, Adreno 618).
+
+Base and vendored components
+* Base: snapshot of ry-diffusion/Bergamota at 11bca72 (MIT; xnu/ APSL-2.0), a fork of dipa-studio/ios-sweet.
+* gpu/metal/: vendored from ry-diffusion/Chlorophyll (MIT, excluding mesa and libdrm submodules), adapted
+  for Adreno 618 (0x06010800) and Linux cross-compilation.
+* tools/build-crimson-turnip.sh (MIT): optional out-of-tree builder that fetches ry-diffusion/Crimson
+  (GPL-2.0-or-later OR LGPL-3.0-or-later) and Mesa Turnip into gitignored research/crimson-build/.
 
 Licenses
-* Everything except xnu/: MIT, see LICENSE. This covers the Bergamota code and the changes made here.
-* xnu/: the patches modify Apple's XNU kernel, which is licensed under the Apple Public Source License 2.0
-  (xnu/LICENSE). The patches and any kernel built from them are distributed under APSL-2.0.
-* Third-party programs and libraries keep their own licenses. Their license files stay next to them
-  (for example tools/berga-tools/LICENSES/ when present, and the header of each third-party file).
+* Everything except xnu/: MIT (see LICENSE).
+* xnu/: patches against Apple XNU (xnu-11215), distributed under Apple Public Source License 2.0 (xnu/LICENSE).
+* Third-party components retain their original licenses next to their files (e.g. gpu/metal/LICENSE.hackios-userland).
 
 Not in this repository
-* Apple's firmware, iOS images, IPSW files, kernelcaches and device trees.
-* Qualcomm and Xiaomi firmware, device dumps, partition backups, serial numbers and calibration data.
-  Users supply their own files. tools/renegade/fetch_local.py reads a local IPSW.
+* Apple firmware, IPSWs, DMGs, kernelcaches, dyld shared caches, and DeviceTrees.
+* Qualcomm and Xiaomi firmware blobs, device dumps, partition backups, serial numbers, calibration data, and SSH keys.
+* GPL/LGPL source trees (optional Crimson/Turnip builds live exclusively in gitignored research/).
 
-Reference projects read for hardware facts only (no code copied)
-* olaffx/ios-miatoll (Redmi Note 9 Pro, miatoll) and qdizax-w/hakios-sm7125 (miatoll, SM7125).
-  Neither repository has a license file. Their code is not used without permission from the authors.
+Reference projects consulted for hardware facts only (no code copied)
+* olaffx/ios-miatoll and qdizax-w/hakios-sm7125 (no license file; hardware addresses/register facts only).

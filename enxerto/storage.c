@@ -225,6 +225,24 @@ static const char *readback(struct stor *s, const struct stor_part *p, uint64_t 
 	return 0;
 }
 
+const char *stor_read(struct stor *s, const struct stor_part *p, uint64_t off, uint8_t *dst, uint64_t len)
+{
+	const char *e = check_range(s, p, off, len);
+	uint64_t done = 0;
+
+	if (e)
+		return e;
+	while (done < len) {
+		uint64_t n = len - done > STOR_HALF ? STOR_HALF : len - done;
+		e = s->bd.read(s->bd.ctx, p->lun, p->first + (off + done) / STOR_BLK, n / STOR_BLK, dst + done);
+		if (e)
+			return e;
+		done += n;
+		note_progress(s, n);
+	}
+	return 0;
+}
+
 const char *stor_write(struct stor *s, const struct stor_part *p, uint64_t off, const uint8_t *src, uint64_t len)
 {
 	const char *e = check_range(s, p, off, len);

@@ -3,6 +3,10 @@
 #   gpu/freedreno-bergamota/build.sh [OUTDIR]     default: gpu/freedreno-bergamota/out/libdrm.2.dylib
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$HERE/../.." && pwd)"
+if [ "$(uname -s)" = Linux ] && [ -d "$REPO/tools/linux-ios-bin" ]; then
+  export PATH="$REPO/tools/linux-ios-bin:$PATH"
+fi
 OUT="${1:-$HERE/out}"
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 mkdir -p "$OUT"

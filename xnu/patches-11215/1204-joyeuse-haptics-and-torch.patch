@@ -1,0 +1,556 @@
+From f94186346a8195ff0ff604ba1963896a4c14ddaa Mon Sep 17 00:00:00 2001
+From: ios18-joyeuse <ios18-joyeuse@local>
+Date: Sat, 5 Dec 2026 12:14:45 +1200
+Subject: [PATCH] joyeuse: AW8624 haptics (I2C4 shared bus) and read-only
+ PM6150L torch probe
+
+---
+ bsd/conf/files             |   1 +
+ bsd/dev/bergamota_haptic.c | 502 +++++++++++++++++++++++++++++++++++++
+ bsd/dev/bergamota_ufs.c    |   2 +
+ 3 files changed, 505 insertions(+)
+ create mode 100644 bsd/dev/bergamota_haptic.c
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index e0ce0a2..4e62d29 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -125,6 +125,7 @@ bsd/dev/bergamota_wpa.c			standard
+ bsd/dev/bergamota_wlan_frames.c		standard
+ bsd/dev/bergamota_sensors.c		standard
+ bsd/dev/bergamota_ext4.c		standard
++bsd/dev/bergamota_haptic.c		standard
+ bsd/dev/beryllium_bt_hci.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+diff --git a/bsd/dev/bergamota_haptic.c b/bsd/dev/bergamota_haptic.c
+new file mode 100644
+index 0000000..565e1ac
+--- /dev/null
++++ b/bsd/dev/bergamota_haptic.c
+@@ -0,0 +1,502 @@
++/*
++ * Redmi Note 9 Pro (joyeuse, SM7125): AW8624 LRA haptic driver, shared I2C4
++ * bus helpers (TLMM West GPIO 115/116), and read-only PM6150L torch probe.
++ *
++ * Off by default on all boards.
++ *   bergamotahaptic=0   off (default)
++ *   bergamotahaptic=1   read-only chip ID probe on I2C4 addr 0x5a (reg 0x00 == 0x24)
++ *   bergamotahaptic=2   pulse reset GPIO 52, probe ID, initialize standby/PWM/brake regs
++ *   bergamotahaptic=3   2 + publish /dev/bergamota-haptic and kern.bergamota_haptic
++ *   bergamotatorch=1    read-only probe of PM6150L SID 5 flash-led-v2 (0xd304/0xd305)
++ */
++#if defined(ARM64_BOARD_CONFIG_BERGAMOTA)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/conf.h>
++#include <sys/uio.h>
++#include <sys/sysctl.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include "bergamota_board.h"
++#include "bergamota_spmi.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++
++bool bergamota_joyeuse_i2c4_lock(void);
++void bergamota_joyeuse_i2c4_unlock(void);
++bool bergamota_joyeuse_i2c4_read(uint8_t addr7, uint8_t reg, uint8_t *out, unsigned len);
++bool bergamota_joyeuse_i2c4_write(uint8_t addr7, uint8_t reg, const uint8_t *data, unsigned len);
++void bergamota_haptic_init(void);
++
++#define JOY_TLMM_WEST_PA        0x03500000u
++#define JOY_TLMM_WEST_SIZE      0x00080000u
++#define JOY_GPIO_CFG(n)         ((uint32_t)(n) * 0x1000u)
++#define JOY_GPIO_IO(n)          (JOY_GPIO_CFG(n) + 4u)
++#define JOY_CFG_PULL_UP         3u
++#define JOY_CFG_OUTPUT          (1u << 9)
++
++#define JOY_I2C4_SDA            115u
++#define JOY_I2C4_SCL            116u
++#define JOY_AW_RST_GPIO         52u
++
++#define AW8624_ADDR             0x5au
++#define AW_REG_ID               0x00u
++#define AW_CHIP_ID              0x24u
++#define AW_REG_SYSINT           0x02u
++#define AW_REG_SYSCTRL          0x04u
++#define AW_REG_GO               0x05u
++#define AW_REG_WAVSEQ1          0x07u
++#define AW_REG_WAVSEQ2          0x08u
++#define AW_REG_PWMDBG           0x2eu
++#define AW_REG_SW_BRAKE         0x39u
++#define AW_REG_DATDBG           0x3bu
++#define AW_REG_GLB_STATE        0x47u
++#define AW_SYSINT_FAULTS        0x46u   /* OV / OC / OT */
++#define AW_MAX_MS               500u
++
++static vm_offset_t joy_tlmm;
++static volatile uint32_t joy_i2c4_busy;
++static int hap_mode;
++static bool hap_ready, hap_faulted;
++static int hap_sleep_chan;
++
++static inline uint32_t
++tlmm_rd(uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(joy_tlmm + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++tlmm_wr(uint32_t off, uint32_t val)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(joy_tlmm + off) = val;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static void
++hap_sleep_ms(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&hap_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++i2c4_map_tlmm(void)
++{
++	if (joy_tlmm != 0) {
++		return true;
++	}
++	vm_offset_t va = ml_io_map(JOY_TLMM_WEST_PA, JOY_TLMM_WEST_SIZE);
++	if (va == 0) {
++		return false;
++	}
++	joy_tlmm = va;
++	return true;
++}
++
++bool
++bergamota_joyeuse_i2c4_lock(void)
++{
++	for (unsigned i = 0; i < 4000; i++) {
++		if (!__atomic_exchange_n(&joy_i2c4_busy, 1u, __ATOMIC_ACQUIRE)) {
++			return true;
++		}
++		delay(50);
++	}
++	return false;
++}
++
++void
++bergamota_joyeuse_i2c4_unlock(void)
++{
++	__atomic_store_n(&joy_i2c4_busy, 0u, __ATOMIC_RELEASE);
++}
++
++static void
++i2c4_line(unsigned pin, bool high)
++{
++	tlmm_wr(JOY_GPIO_IO(pin), 0u);
++	tlmm_wr(JOY_GPIO_CFG(pin), JOY_CFG_PULL_UP | (high ? 0u : JOY_CFG_OUTPUT));
++}
++
++static bool
++i2c4_level(unsigned pin)
++{
++	return (tlmm_rd(JOY_GPIO_IO(pin)) & 1u) != 0;
++}
++
++static void
++i2c4_start(void)
++{
++	i2c4_line(JOY_I2C4_SDA, true);
++	i2c4_line(JOY_I2C4_SCL, true);
++	delay(5);
++	i2c4_line(JOY_I2C4_SDA, false);
++	delay(5);
++	i2c4_line(JOY_I2C4_SCL, false);
++	delay(5);
++}
++
++static void
++i2c4_stop(void)
++{
++	i2c4_line(JOY_I2C4_SDA, false);
++	delay(5);
++	i2c4_line(JOY_I2C4_SCL, true);
++	delay(5);
++	i2c4_line(JOY_I2C4_SDA, true);
++	delay(5);
++}
++
++static bool
++i2c4_bit(bool out)
++{
++	i2c4_line(JOY_I2C4_SDA, out);
++	delay(5);
++	i2c4_line(JOY_I2C4_SCL, true);
++	for (unsigned s = 0; !i2c4_level(JOY_I2C4_SCL) && s < 100; s++) {
++		delay(5);
++	}
++	delay(5);
++	bool in = i2c4_level(JOY_I2C4_SDA);
++	i2c4_line(JOY_I2C4_SCL, false);
++	return in;
++}
++
++static bool
++i2c4_tx_byte(uint8_t b)
++{
++	for (int bit = 7; bit >= 0; bit--) {
++		(void)i2c4_bit(((b >> bit) & 1u) != 0);
++	}
++	return !i2c4_bit(true);
++}
++
++static uint8_t
++i2c4_rx_byte(bool ack)
++{
++	uint8_t b = 0;
++	for (int bit = 7; bit >= 0; bit--) {
++		b = (uint8_t)((b << 1) | (i2c4_bit(true) ? 1u : 0u));
++	}
++	(void)i2c4_bit(!ack);
++	return b;
++}
++
++static bool
++i2c4_acquire_pins(uint32_t saved_cfg[2], uint32_t saved_io[2])
++{
++	if (!i2c4_map_tlmm() || !bergamota_joyeuse_i2c4_lock()) {
++		return false;
++	}
++	saved_cfg[0] = tlmm_rd(JOY_GPIO_CFG(JOY_I2C4_SDA));
++	saved_cfg[1] = tlmm_rd(JOY_GPIO_CFG(JOY_I2C4_SCL));
++	saved_io[0] = tlmm_rd(JOY_GPIO_IO(JOY_I2C4_SDA));
++	saved_io[1] = tlmm_rd(JOY_GPIO_IO(JOY_I2C4_SCL));
++	i2c4_line(JOY_I2C4_SDA, true);
++	i2c4_line(JOY_I2C4_SCL, true);
++	delay(5);
++	if (!i2c4_level(JOY_I2C4_SDA) || !i2c4_level(JOY_I2C4_SCL)) {
++		tlmm_wr(JOY_GPIO_IO(JOY_I2C4_SDA), saved_io[0] & 2u);
++		tlmm_wr(JOY_GPIO_IO(JOY_I2C4_SCL), saved_io[1] & 2u);
++		tlmm_wr(JOY_GPIO_CFG(JOY_I2C4_SDA), saved_cfg[0]);
++		tlmm_wr(JOY_GPIO_CFG(JOY_I2C4_SCL), saved_cfg[1]);
++		bergamota_joyeuse_i2c4_unlock();
++		return false;
++	}
++	return true;
++}
++
++static void
++i2c4_release_pins(const uint32_t saved_cfg[2], const uint32_t saved_io[2])
++{
++	tlmm_wr(JOY_GPIO_IO(JOY_I2C4_SDA), saved_io[0] & 2u);
++	tlmm_wr(JOY_GPIO_IO(JOY_I2C4_SCL), saved_io[1] & 2u);
++	tlmm_wr(JOY_GPIO_CFG(JOY_I2C4_SDA), saved_cfg[0]);
++	tlmm_wr(JOY_GPIO_CFG(JOY_I2C4_SCL), saved_cfg[1]);
++	bergamota_joyeuse_i2c4_unlock();
++}
++
++bool
++bergamota_joyeuse_i2c4_read(uint8_t addr7, uint8_t reg, uint8_t *out, unsigned len)
++{
++	uint32_t scfg[2], sio[2];
++	if (!out || len == 0 || !i2c4_acquire_pins(scfg, sio)) {
++		return false;
++	}
++	i2c4_start();
++	bool ok = i2c4_tx_byte((uint8_t)(addr7 << 1)) && i2c4_tx_byte(reg);
++	if (ok) {
++		i2c4_start();
++		ok = i2c4_tx_byte((uint8_t)((addr7 << 1) | 1u));
++	}
++	for (unsigned i = 0; ok && i < len; i++) {
++		out[i] = i2c4_rx_byte(i + 1 < len);
++	}
++	i2c4_stop();
++	i2c4_release_pins(scfg, sio);
++	return ok;
++}
++
++bool
++bergamota_joyeuse_i2c4_write(uint8_t addr7, uint8_t reg, const uint8_t *data, unsigned len)
++{
++	uint32_t scfg[2], sio[2];
++	if (!data || len == 0 || !i2c4_acquire_pins(scfg, sio)) {
++		return false;
++	}
++	i2c4_start();
++	bool ok = i2c4_tx_byte((uint8_t)(addr7 << 1)) && i2c4_tx_byte(reg);
++	for (unsigned i = 0; ok && i < len; i++) {
++		ok = i2c4_tx_byte(data[i]);
++	}
++	i2c4_stop();
++	i2c4_release_pins(scfg, sio);
++	return ok;
++}
++
++static void
++aw_reset_pin(bool high)
++{
++	if (!i2c4_map_tlmm()) {
++		return;
++	}
++	tlmm_wr(JOY_GPIO_IO(JOY_AW_RST_GPIO), high ? 2u : 0u);
++	tlmm_wr(JOY_GPIO_CFG(JOY_AW_RST_GPIO), JOY_CFG_OUTPUT);
++}
++
++static void
++aw_abort(const char *why)
++{
++	if (!hap_faulted) {
++		hap_faulted = true;
++		hap_ready = false;
++		printf("BERGAMOTA HAPTIC: %s; holding AW8624 reset low\n", why);
++		aw_reset_pin(false);
++	}
++}
++
++static bool
++aw_write_verify(uint8_t reg, uint8_t val)
++{
++	uint8_t back = 0;
++	if (hap_faulted) {
++		return false;
++	}
++	if (!bergamota_joyeuse_i2c4_write(AW8624_ADDR, reg, &val, 1)) {
++		aw_abort("I2C write NACK");
++		return false;
++	}
++	if (!bergamota_joyeuse_i2c4_read(AW8624_ADDR, reg, &back, 1) || back != val) {
++		aw_abort("register readback mismatch");
++		return false;
++	}
++	return true;
++}
++
++static bool
++aw_check_health(void)
++{
++	uint8_t flags = 0;
++	if (!bergamota_joyeuse_i2c4_read(AW8624_ADDR, AW_REG_SYSINT, &flags, 1)) {
++		aw_abort("SYSINT read failed");
++		return false;
++	}
++	if (flags & AW_SYSINT_FAULTS) {
++		printf("BERGAMOTA HAPTIC: AW8624 fault SYSINT=%#x\n", flags);
++		aw_abort("hardware fault");
++		return false;
++	}
++	return true;
++}
++
++static int
++aw_trigger_ms(unsigned ms)
++{
++	if (!hap_ready || hap_faulted) {
++		return ENODEV;
++	}
++	if (ms == 0) {
++		return 0;
++	}
++	if (ms > AW_MAX_MS) {
++		ms = AW_MAX_MS;
++	}
++	if (!aw_check_health()) {
++		return EIO;
++	}
++	uint8_t go = 1u, stop = 0u, sys = 0u;
++	if (!bergamota_joyeuse_i2c4_read(AW8624_ADDR, AW_REG_SYSCTRL, &sys, 1)) {
++		aw_abort("SYSCTRL read failed");
++		return EIO;
++	}
++	/* Ensure active RAM play mode, trigger waveform 1, wait bounded duration, return to standby. */
++	if (!aw_write_verify(AW_REG_SYSCTRL, (uint8_t)(sys & ~(0x0cu | 0x01u))) ||
++	    !aw_write_verify(AW_REG_WAVSEQ1, 1u) ||
++	    !aw_write_verify(AW_REG_WAVSEQ2, 0u) ||
++	    !bergamota_joyeuse_i2c4_write(AW8624_ADDR, AW_REG_GO, &go, 1)) {
++		aw_abort("play trigger failed");
++		return EIO;
++	}
++	hap_sleep_ms(ms);
++	(void)bergamota_joyeuse_i2c4_write(AW8624_ADDR, AW_REG_GO, &stop, 1);
++	(void)aw_write_verify(AW_REG_SYSCTRL, (uint8_t)((sys & ~0x0cu) | 0x01u));
++	(void)aw_check_health();
++	return hap_faulted ? EIO : 0;
++}
++
++static int
++hap_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++hap_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	uint32_t ms = 0;
++	if (uio_resid(uio) < (user_ssize_t)sizeof(ms)) {
++		return EINVAL;
++	}
++	int err = uiomove((caddr_t)&ms, sizeof(ms), uio);
++	if (err != 0) {
++		return err;
++	}
++	return aw_trigger_ms(ms);
++}
++
++static const struct cdevsw hap_cdevsw = {
++	.d_open = hap_open,
++	.d_close = hap_open,
++	.d_read = eno_rdwrt,
++	.d_write = hap_write,
++	.d_ioctl = eno_ioctl,
++	.d_stop = eno_stop,
++	.d_reset = eno_reset,
++	.d_select = eno_select,
++	.d_mmap = eno_mmap,
++	.d_strategy = eno_strat,
++	.d_type = 0,
++};
++
++static int
++hap_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int ms = 0;
++	int err = sysctl_handle_int(oidp, &ms, 0, req);
++	if (err || !req->newptr) {
++		return err;
++	}
++	return aw_trigger_ms(ms > 0 ? (unsigned)ms : 0u);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_haptic,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, hap_sysctl, "I",
++    "joyeuse AW8624 haptic test pulse in ms (1..500, requires bergamotahaptic=3)");
++
++static void
++joyeuse_torch_probe(void)
++{
++	int torch = 0;
++	(void)PE_parse_boot_argn("bergamotatorch", &torch, sizeof(torch));
++	if (!torch) {
++		return;
++	}
++	if (bergamota_spmi_init() != 0) {
++		printf("BERGAMOTA TORCH: SPMI unavailable\n");
++		return;
++	}
++	uint8_t type = 0, subtype = 0;
++	if (bergamota_spmi_read(5, 0xd304u, &type) == 0 &&
++	    bergamota_spmi_read(5, 0xd305u, &subtype) == 0) {
++		printf("BERGAMOTA TORCH: PM6150L SID 5 0xd300 flash-led-v2 type=%#x subtype=%#x (read-only probe)\n",
++		    type, subtype);
++	} else {
++		printf("BERGAMOTA TORCH: PM6150L SID 5 0xd304/0xd305 read failed\n");
++	}
++}
++
++static void
++hap_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	hap_sleep_ms(2000);
++	joyeuse_torch_probe();
++	if (hap_mode <= 0) {
++		goto out;
++	}
++	if (!i2c4_map_tlmm()) {
++		printf("BERGAMOTA HAPTIC: TLMM west map failed\n");
++		goto out;
++	}
++	if (hap_mode >= 2) {
++		aw_reset_pin(false);
++		hap_sleep_ms(5);
++		aw_reset_pin(true);
++		hap_sleep_ms(5);
++	}
++	uint8_t id = 0;
++	if (!bergamota_joyeuse_i2c4_read(AW8624_ADDR, AW_REG_ID, &id, 1)) {
++		printf("BERGAMOTA HAPTIC: AW8624 at 0x%02x did not answer on I2C4 (GPIO 115/116)\n", AW8624_ADDR);
++		goto out;
++	}
++	printf("BERGAMOTA HAPTIC: AW8624 chip ID=%#x (%s)\n", id, id == AW_CHIP_ID ? "OK" : "unexpected");
++	if (id != AW_CHIP_ID || hap_mode < 2) {
++		goto out;
++	}
++	/* Configure standby, 24 kHz PWM, brake, gain; verify no OV/OC/OT faults. */
++	uint8_t pwm = 0, sys = 0;
++	if (!bergamota_joyeuse_i2c4_read(AW8624_ADDR, AW_REG_SYSCTRL, &sys, 1) ||
++	    !bergamota_joyeuse_i2c4_read(AW8624_ADDR, AW_REG_PWMDBG, &pwm, 1) ||
++	    !aw_write_verify(AW_REG_SYSCTRL, (uint8_t)((sys & ~0x0cu) | 0x01u)) ||
++	    !aw_write_verify(AW_REG_PWMDBG, (uint8_t)((pwm & ~0x60u) | 0x40u)) ||
++	    !aw_write_verify(AW_REG_SW_BRAKE, 0x2cu) ||
++	    !aw_write_verify(AW_REG_DATDBG, 0x80u) ||
++	    !aw_check_health()) {
++		goto out;
++	}
++	hap_ready = true;
++	printf("BERGAMOTA HAPTIC: AW8624 initialized (mode=%d)\n", hap_mode);
++	if (hap_mode >= 3) {
++		int major = cdevsw_add(-1, &hap_cdevsw);
++		if (major >= 0 &&
++		    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0660, "bergamota-haptic") != NULL) {
++			printf("BERGAMOTA HAPTIC: published /dev/bergamota-haptic\n");
++		} else {
++			printf("BERGAMOTA HAPTIC: failed to publish /dev/bergamota-haptic\n");
++		}
++	}
++out:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++bergamota_haptic_init(void)
++{
++	int torch = 0;
++	if (!bergamota_board_joyeuse()) {
++		return;
++	}
++	(void)PE_parse_boot_argn("bergamotahaptic", &hap_mode, sizeof(hap_mode));
++	(void)PE_parse_boot_argn("bergamotatorch", &torch, sizeof(torch));
++	if (hap_mode <= 0 && torch <= 0) {
++		return;
++	}
++	thread_t thread;
++	if (kernel_thread_start(hap_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
+diff --git a/bsd/dev/bergamota_ufs.c b/bsd/dev/bergamota_ufs.c
+index 58dd767..4737c2b 100644
+--- a/bsd/dev/bergamota_ufs.c
++++ b/bsd/dev/bergamota_ufs.c
+@@ -77,6 +77,7 @@ extern void bergamota_cpufreq_max(void);
+ extern void bergamota_charger_start(void);
+ extern void bergamota_a630_probe(void);
+ extern void bergamota_sensors_init(void);
++extern void bergamota_haptic_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -1160,6 +1161,7 @@ bergamota_ufs_init(void)
+ 	beryllium_wlan_init();      /* boot-arg bergamotawlan=N, off by default */
+ 	bergamota80211_init();          /* boot-arg bergamota80211=N (iOS 26 Wi-Fi stand-in), off by default */
+ 	bergamota_sensors_init();         /* boot-arg bergamotasensors=N: /dev/bergamota-sensors, off by default */
++	bergamota_haptic_init();          /* joyeuse: boot-arg bergamotahaptic=N / bergamotatorch=1, off by default */
+ 	return 0;
+ }
+ 
+-- 
+2.43.0
+

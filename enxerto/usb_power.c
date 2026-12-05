@@ -13,6 +13,18 @@
 #define GCC		0x00100000UL
 #define USB30_PRIM_BCR	0x0f000
 #define USB30_GDSCR	0x0f004
+#if defined(BOARD_JOYEUSE)
+/* SM7125 / SC7180 GCC USB30_PRIM & QUSB2PHY_PRIM offsets (gcc-sc7180.c / miatoll.dtb). */
+#define MASTER_CBCR	0x0f010
+#define SLEEP_CBCR	0x0f014
+#define MOCK_UTMI_CBCR	0x0f018
+#define MASTER_RCG	0x0f01c	/* CMD; CFG at +4 */
+#define MOCK_UTMI_RCG	0x0f034
+#define PHY_AUX_CBCR	0x0f050
+#define PHY_AUX_RCG	0x0f060
+#define CLKREF_EN	0x8c010
+#define QUSB2PHY_BCR	0x26000
+#else
 #define MASTER_CBCR	0x0f00c
 #define SLEEP_CBCR	0x0f010
 #define MOCK_UTMI_CBCR	0x0f014
@@ -20,12 +32,13 @@
 #define MOCK_UTMI_RCG	0x0f030
 #define PHY_AUX_CBCR	0x0f04c
 #define PHY_AUX_RCG	0x0f05c
+#define CLKREF_EN	0x8c008
+#define QUSB2PHY_BCR	0x12000
+#endif
 #define CFG_NOC_CBCR	0x0502c
 #define AGGRE_CBCR	0x8201c
 #define AHB2PHY_BCR	0x6a000
 #define AHB2PHY_CBCR	0x6a004
-#define CLKREF_EN	0x8c008
-#define QUSB2PHY_BCR	0x12000
 
 #if defined(BOARD_JOYEUSE)
 #define QUSB2		0x088e3000UL	/* qusb@88e3000 in the joyeuse stock DT (SM7125) */

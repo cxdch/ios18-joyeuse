@@ -1,0 +1,530 @@
+From 1562490ba49d57abfc4550159a840aee1a5d9a8a Mon Sep 17 00:00:00 2001
+From: ios18-joyeuse <ios18-joyeuse@local>
+Date: Sat, 5 Dec 2026 13:58:24 +1200
+Subject: [PATCH] joyeuse: TAS2562 SmartPA speaker amp driver on shared I2C4
+
+---
+ bsd/conf/files            |   1 +
+ bsd/dev/bergamota_audio.c | 477 ++++++++++++++++++++++++++++++++++++++
+ bsd/dev/bergamota_ufs.c   |   2 +
+ 3 files changed, 480 insertions(+)
+ create mode 100644 bsd/dev/bergamota_audio.c
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 4e62d29..2220f2d 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -126,6 +126,7 @@ bsd/dev/bergamota_wlan_frames.c		standard
+ bsd/dev/bergamota_sensors.c		standard
+ bsd/dev/bergamota_ext4.c		standard
+ bsd/dev/bergamota_haptic.c		standard
++bsd/dev/bergamota_audio.c		standard
+ bsd/dev/beryllium_bt_hci.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+diff --git a/bsd/dev/bergamota_audio.c b/bsd/dev/bergamota_audio.c
+new file mode 100644
+index 0000000..f773766
+--- /dev/null
++++ b/bsd/dev/bergamota_audio.c
+@@ -0,0 +1,477 @@
++/*
++ * Redmi Note 9 Pro (joyeuse, SM7125): TI TAS2562 SmartPA speaker amplifier
++ * bring-up over the shared I2C4 bus (TLMM WEST GPIO 115/116, addr 0x4c,
++ * reset GPIO 51 on TLMM WEST, IRQ GPIO 33 on TLMM NORTH — miatoll DTBO
++ * fragment@82 "wcd937x Audio Codec AB IDP JOYEUSE").
++ *
++ * Off by default on all boards.
++ *   bergamotaaudio=0   off (default; no MMIO, no I2C traffic, no log line)
++ *   bergamotaaudio=1   read-only I2C4 probe at 0x4c + reset/IRQ GPIO read
++ *   bergamotaaudio=2   pulse reset GPIO 51, soft-reset TAS2562, program
++ *                      I2S/TDM slot 0 + safe gain/boost defaults (standby)
++ *   bergamotaaudio=3   2 + publish /dev/bergamota-audio and kern.bergamota_audio
++ */
++#if defined(ARM64_BOARD_CONFIG_BERGAMOTA)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/conf.h>
++#include <sys/uio.h>
++#include <sys/sysctl.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include "bergamota_board.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++extern bool bergamota_joyeuse_i2c4_read(uint8_t addr7, uint8_t reg, uint8_t *out, unsigned len);
++extern bool bergamota_joyeuse_i2c4_write(uint8_t addr7, uint8_t reg, const uint8_t *data, unsigned len);
++
++void bergamota_audio_init(void);
++
++#define JOY_TLMM_WEST_PA        0x03500000u
++#define JOY_TLMM_WEST_SIZE      0x00080000u
++#define JOY_TLMM_NORTH_PA       0x03900000u
++#define JOY_TLMM_NORTH_SIZE     0x00040000u
++#define JOY_GPIO_CFG(n)         ((uint32_t)(n) * 0x1000u)
++#define JOY_GPIO_IO(n)          (JOY_GPIO_CFG(n) + 4u)
++#define JOY_CFG_OUTPUT          (1u << 9)
++
++#define JOY_TAS_RST_GPIO        51u             /* TLMM WEST gpio51 (0x33) */
++#define JOY_TAS_IRQ_GPIO        33u             /* TLMM NORTH gpio33 (0x21) */
++#define TAS2562_ADDR            0x4cu           /* ti,tas2562@4c on qupv3_se4_i2c */
++
++/* TI TAS2562 Book 0, Page 0 register map (datasheet SLASEU1) */
++#define TAS_REG_PAGE            0x00u
++#define TAS_REG_SW_RESET        0x01u
++#define TAS_REG_PWR_CTL         0x02u           /* [1:0]: 00=active, 01=mute, 10=sw shutdown */
++#define TAS_REG_PB_CFG1         0x03u           /* [5:1]: amp level 0..28 (0.5 dB steps from 7 dBV) */
++#define TAS_REG_MISC_CFG1       0x04u
++#define TAS_REG_MISC_CFG2       0x05u           /* IV sense + VSNS/ISNS enable */
++#define TAS_REG_TDM_CFG0        0x06u           /* sample rate + auto rate */
++#define TAS_REG_TDM_CFG1        0x07u           /* RX offset & polarity (I2S = 1-bit offset) */
++#define TAS_REG_TDM_CFG2        0x08u           /* [5:4] SCFG (01=left), [3:2] SLEN, [1:0] WLEN */
++#define TAS_REG_TDM_CFG3        0x09u           /* [3:0] RX left slot (0), [7:4] RX right slot (1) */
++#define TAS_REG_TDM_CFG5        0x0bu           /* VSNS slot (2) */
++#define TAS_REG_TDM_CFG6        0x0cu           /* ISNS slot (0) */
++#define TAS_REG_INT_MASK0       0x1au
++#define TAS_REG_INT_MASK1       0x1bu
++#define TAS_REG_INT_LTCH0       0x24u           /* latched fault flags 0 (OC/OT/UVLO/CLK) */
++#define TAS_REG_INT_LTCH1       0x25u           /* latched fault flags 1 */
++#define TAS_REG_BOOST_CFG4      0x34u
++#define TAS_REG_REV_ID          0x7du           /* silicon revision ID */
++#define TAS_REG_BOOK            0x7fu
++
++#define TAS_PWR_ACTIVE          0x00u           /* active, IV-sense off (bits 3:2 = 00) */
++#define TAS_PWR_MUTE            0x01u           /* mute */
++#define TAS_PWR_SHUTDOWN        0x02u           /* software shutdown (standby) */
++#define TAS_DEFAULT_GAIN        14u             /* safe mid-level amp gain (0..28) */
++
++static vm_offset_t aud_tlmm_west;
++static vm_offset_t aud_tlmm_north;
++static int aud_sleep_chan;
++static unsigned aud_stage;
++static bool aud_started;
++static bool aud_present;
++static bool aud_initialized;
++static uint8_t aud_rev_id;
++static uint8_t aud_pwr_mode = TAS_PWR_SHUTDOWN;
++static uint8_t aud_gain = TAS_DEFAULT_GAIN;
++static uint8_t aud_last_ltch0;
++static uint8_t aud_last_ltch1;
++static volatile uint32_t aud_lock;
++static int aud_cdev_major = -1;
++
++static inline uint32_t
++aud_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++aud_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static void
++aud_sleep_ms(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&aud_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++aud_map_tlmm(void)
++{
++	if (!aud_tlmm_west) {
++		aud_tlmm_west = ml_io_map(JOY_TLMM_WEST_PA, JOY_TLMM_WEST_SIZE);
++	}
++	if (!aud_tlmm_north) {
++		aud_tlmm_north = ml_io_map(JOY_TLMM_NORTH_PA, JOY_TLMM_NORTH_SIZE);
++	}
++	return aud_tlmm_west != 0 && aud_tlmm_north != 0;
++}
++
++static bool
++aud_trylock(void)
++{
++	for (unsigned i = 0; i < 2000; i++) {
++		if (!__atomic_exchange_n(&aud_lock, 1u, __ATOMIC_ACQUIRE)) {
++			return true;
++		}
++		delay(50);
++	}
++	return false;
++}
++
++static void
++aud_unlock(void)
++{
++	__atomic_store_n(&aud_lock, 0u, __ATOMIC_RELEASE);
++}
++
++static bool
++tas_rd8(uint8_t reg, uint8_t *val)
++{
++	return bergamota_joyeuse_i2c4_read(TAS2562_ADDR, reg, val, 1);
++}
++
++static bool
++tas_wr8(uint8_t reg, uint8_t val)
++{
++	return bergamota_joyeuse_i2c4_write(TAS2562_ADDR, reg, &val, 1);
++}
++
++static bool
++tas_select_book0_page0(void)
++{
++	return tas_wr8(TAS_REG_PAGE, 0x00u) && tas_wr8(TAS_REG_BOOK, 0x00u) && tas_wr8(TAS_REG_PAGE, 0x00u);
++}
++
++static void
++tas_hw_reset(void)
++{
++	if (!aud_map_tlmm()) {
++		return;
++	}
++	/* GPIO 51 (TLMM WEST): drive low 2 ms, then high 5 ms to release TAS2562 reset */
++	aud_wr(aud_tlmm_west, JOY_GPIO_CFG(JOY_TAS_RST_GPIO), JOY_CFG_OUTPUT);
++	aud_wr(aud_tlmm_west, JOY_GPIO_IO(JOY_TAS_RST_GPIO), 0u);
++	aud_sleep_ms(2);
++	aud_wr(aud_tlmm_west, JOY_GPIO_IO(JOY_TAS_RST_GPIO), 2u);
++	aud_sleep_ms(5);
++}
++
++static bool
++tas_probe(bool do_reset)
++{
++	if (do_reset) {
++		tas_hw_reset();
++	}
++	uint8_t rev = 0, pwr = 0, tdm0 = 0, tdm2 = 0, l0 = 0, l1 = 0;
++	if (!tas_rd8(TAS_REG_REV_ID, &rev)) {
++		printf("BERGAMOTA AUDIO: TAS2562 @0x4c no ACK on I2C4\n");
++		return false;
++	}
++	(void)tas_rd8(TAS_REG_PWR_CTL, &pwr);
++	(void)tas_rd8(TAS_REG_TDM_CFG0, &tdm0);
++	(void)tas_rd8(TAS_REG_TDM_CFG2, &tdm2);
++	(void)tas_rd8(TAS_REG_INT_LTCH0, &l0);
++	(void)tas_rd8(TAS_REG_INT_LTCH1, &l1);
++	aud_present = true;
++	aud_rev_id = rev;
++	aud_pwr_mode = pwr & 0x03u;
++	aud_last_ltch0 = l0;
++	aud_last_ltch1 = l1;
++
++	uint32_t rst_io = aud_map_tlmm() ? (aud_rd(aud_tlmm_west, JOY_GPIO_IO(JOY_TAS_RST_GPIO)) & 3u) : 0u;
++	uint32_t irq_io = aud_map_tlmm() ? (aud_rd(aud_tlmm_north, JOY_GPIO_IO(JOY_TAS_IRQ_GPIO)) & 1u) : 0u;
++	printf("BERGAMOTA AUDIO: TAS2562 @0x4c rev=%#04x pwr=%#04x tdm0=%#04x tdm2=%#04x ltch=%#04x/%#04x rst_io=%u irq=%u\n",
++	    rev, pwr, tdm0, tdm2, l0, l1, rst_io, irq_io);
++	return true;
++}
++
++static bool
++tas_configure(void)
++{
++	if (!tas_select_book0_page0()) {
++		printf("BERGAMOTA AUDIO: TAS2562 book/page select failed\n");
++		return false;
++	}
++	if (!tas_wr8(TAS_REG_SW_RESET, 0x01u)) {
++		printf("BERGAMOTA AUDIO: TAS2562 SW reset write failed\n");
++		return false;
++	}
++	aud_sleep_ms(2);
++	if (!tas_select_book0_page0()) {
++		return false;
++	}
++
++	/*
++	 * Program Joyeuse DTBO audio defaults (ti,asi-format=0 I2S, left-slot=0,
++	 * right-slot=1, imon-slot=0, vmon-slot=2, 48 kHz auto-rate, 16-bit word /
++	 * 32-bit slot, safe mid gain) and leave amplifier in software shutdown until
++	 * explicitly activated via /dev/bergamota-audio or kern.bergamota_audio.
++	 */
++	bool ok = true;
++	ok &= tas_wr8(TAS_REG_PWR_CTL, TAS_PWR_SHUTDOWN | 0x0cu); /* sw shutdown, IV-sense off */
++	ok &= tas_wr8(TAS_REG_PB_CFG1, (uint8_t)((aud_gain & 0x1fu) << 1));
++	ok &= tas_wr8(TAS_REG_MISC_CFG2, 0x00u);                  /* keep IV-sense disabled */
++	ok &= tas_wr8(TAS_REG_TDM_CFG0, 0x09u);                   /* auto-rate on, 48 kHz base */
++	ok &= tas_wr8(TAS_REG_TDM_CFG1, 0x02u);                   /* I2S 1-bit RX offset, rising edge */
++	ok &= tas_wr8(TAS_REG_TDM_CFG2, 0x1au);                   /* left channel, 32-bit slot, 16-bit word */
++	ok &= tas_wr8(TAS_REG_TDM_CFG3, 0x10u);                   /* right-slot=1, left-slot=0 */
++	ok &= tas_wr8(TAS_REG_TDM_CFG5, 0x42u);                   /* vmon tx slot 2 */
++	ok &= tas_wr8(TAS_REG_TDM_CFG6, 0x40u);                   /* imon tx slot 0 */
++	ok &= tas_wr8(TAS_REG_INT_MASK0, 0xffu);                  /* mask IRQs until audio IRQ wired */
++	ok &= tas_wr8(TAS_REG_INT_MASK1, 0xffu);
++
++	uint8_t rb_pwr = 0, rb_pb = 0, rb_tdm2 = 0, l0 = 0, l1 = 0;
++	ok &= tas_rd8(TAS_REG_PWR_CTL, &rb_pwr);
++	ok &= tas_rd8(TAS_REG_PB_CFG1, &rb_pb);
++	ok &= tas_rd8(TAS_REG_TDM_CFG2, &rb_tdm2);
++	(void)tas_rd8(TAS_REG_INT_LTCH0, &l0);
++	(void)tas_rd8(TAS_REG_INT_LTCH1, &l1);
++	aud_pwr_mode = rb_pwr & 0x03u;
++	aud_last_ltch0 = l0;
++	aud_last_ltch1 = l1;
++	aud_initialized = ok;
++	printf("BERGAMOTA AUDIO: TAS2562 init %s: pwr=%#04x pb1=%#04x tdm2=%#04x ltch=%#04x/%#04x\n",
++	    ok ? "ok" : "FAILED", rb_pwr, rb_pb, rb_tdm2, l0, l1);
++	return ok;
++}
++
++static int
++tas_set_mode(uint8_t mode)
++{
++	if (!aud_present || !aud_initialized) {
++		return ENXIO;
++	}
++	if (!aud_trylock()) {
++		return EBUSY;
++	}
++	uint8_t val = (uint8_t)((mode & 0x03u) | 0x0cu);
++	bool ok = tas_select_book0_page0() && tas_wr8(TAS_REG_PWR_CTL, val);
++	if (ok) {
++		uint8_t rb = 0;
++		ok = tas_rd8(TAS_REG_PWR_CTL, &rb);
++		if (ok) {
++			aud_pwr_mode = rb & 0x03u;
++		}
++		(void)tas_rd8(TAS_REG_INT_LTCH0, &aud_last_ltch0);
++		(void)tas_rd8(TAS_REG_INT_LTCH1, &aud_last_ltch1);
++	}
++	aud_unlock();
++	return ok ? 0 : EIO;
++}
++
++static int
++tas_set_gain(unsigned gain)
++{
++	if (!aud_present || !aud_initialized) {
++		return ENXIO;
++	}
++	if (gain > 28u) {
++		gain = 28u;
++	}
++	if (!aud_trylock()) {
++		return EBUSY;
++	}
++	bool ok = tas_select_book0_page0() && tas_wr8(TAS_REG_PB_CFG1, (uint8_t)((gain & 0x1fu) << 1));
++	if (ok) {
++		aud_gain = (uint8_t)gain;
++	}
++	aud_unlock();
++	return ok ? 0 : EIO;
++}
++
++/* ---- /dev/bergamota-audio ---- */
++
++static int
++aud_open(dev_t dev, int flags, int devtype, struct proc *p)
++{
++	(void)dev;
++	(void)flags;
++	(void)devtype;
++	(void)p;
++	return aud_present ? 0 : ENXIO;
++}
++
++static int
++aud_close(dev_t dev, int flags, int devtype, struct proc *p)
++{
++	(void)dev;
++	(void)flags;
++	(void)devtype;
++	(void)p;
++	return 0;
++}
++
++static int
++aud_read(dev_t dev, struct uio *uio, int ioflag)
++{
++	(void)dev;
++	(void)ioflag;
++	if (uio_offset(uio) > 0) {
++		return 0;
++	}
++	const char *mstr = aud_pwr_mode == TAS_PWR_ACTIVE ? "active" :
++	    aud_pwr_mode == TAS_PWR_MUTE ? "mute" : "standby";
++	char buf[160];
++	int n = snprintf(buf, sizeof(buf),
++	    "tas2562 rev=%#04x init=%u mode=%s gain=%u ltch=%#04x/%#04x\n",
++	    aud_rev_id, aud_initialized ? 1u : 0u, mstr, aud_gain, aud_last_ltch0, aud_last_ltch1);
++	if (n < 0) {
++		return EIO;
++	}
++	return uiomove(buf, MIN(n, (int)uio_resid(uio)), uio);
++}
++
++static int
++aud_write(dev_t dev, struct uio *uio, int ioflag)
++{
++	(void)dev;
++	(void)ioflag;
++	char buf[48];
++	int len = (int)MIN(uio_resid(uio), (user_ssize_t)(sizeof(buf) - 1));
++	if (len <= 0) {
++		return EINVAL;
++	}
++	int err = uiomove(buf, len, uio);
++	if (err) {
++		return err;
++	}
++	buf[len] = '\0';
++	while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' || buf[len - 1] == ' ')) {
++		buf[--len] = '\0';
++	}
++	if (strcmp(buf, "active") == 0 || strcmp(buf, "unmute") == 0) {
++		return tas_set_mode(TAS_PWR_ACTIVE);
++	}
++	if (strcmp(buf, "mute") == 0) {
++		return tas_set_mode(TAS_PWR_MUTE);
++	}
++	if (strcmp(buf, "standby") == 0 || strcmp(buf, "off") == 0) {
++		return tas_set_mode(TAS_PWR_SHUTDOWN);
++	}
++	if (strcmp(buf, "reset") == 0) {
++		if (!aud_trylock()) {
++			return EBUSY;
++		}
++		bool ok = tas_probe(true) && tas_configure();
++		aud_unlock();
++		return ok ? 0 : EIO;
++	}
++	if (strncmp(buf, "gain ", 5) == 0) {
++		unsigned g = 0;
++		const char *p = buf + 5;
++		if (*p < '0' || *p > '9') {
++			return EINVAL;
++		}
++		while (*p >= '0' && *p <= '9') {
++			g = g * 10u + (unsigned)(*p - '0');
++			p++;
++		}
++		return tas_set_gain(g);
++	}
++	return EINVAL;
++}
++
++static const struct cdevsw aud_cdevsw = {
++	.d_open     = aud_open,
++	.d_close    = aud_close,
++	.d_read     = aud_read,
++	.d_write    = aud_write,
++	.d_ioctl    = eno_ioctl,
++	.d_stop     = eno_stop,
++	.d_reset    = eno_reset,
++	.d_ttys     = NULL,
++	.d_select   = eno_select,
++	.d_mmap     = eno_mmap,
++	.d_strategy = eno_strat,
++	.d_type     = 0,
++};
++
++static int
++sysctl_bergamota_audio SYSCTL_HANDLER_ARGS
++{
++	(void)oidp;
++	(void)arg1;
++	(void)arg2;
++	char buf[160];
++	const char *mstr = aud_pwr_mode == TAS_PWR_ACTIVE ? "active" :
++	    aud_pwr_mode == TAS_PWR_MUTE ? "mute" : "standby";
++	snprintf(buf, sizeof(buf),
++	    "stage=%u present=%u init=%u rev=%#04x mode=%s gain=%u ltch=%#04x/%#04x",
++	    aud_stage, aud_present ? 1u : 0u, aud_initialized ? 1u : 0u,
++	    aud_rev_id, mstr, aud_gain, aud_last_ltch0, aud_last_ltch1);
++	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_audio,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_NOAUTO,
++    NULL, 0, sysctl_bergamota_audio, "A", "Bergamota joyeuse TAS2562 SmartPA status");
++
++static void
++aud_thread(void *arg, wait_result_t wr)
++{
++	(void)arg;
++	(void)wr;
++	aud_sleep_ms(3000);
++	printf("BERGAMOTA AUDIO: joyeuse TAS2562 bring-up stage %u\n", aud_stage);
++	if (!aud_trylock()) {
++		goto out;
++	}
++	bool ok = tas_probe(aud_stage >= 2u);
++	if (ok && aud_stage >= 2u) {
++		ok = tas_configure();
++	}
++	aud_unlock();
++	if (ok && aud_stage >= 3u) {
++		aud_cdev_major = cdevsw_add(-1, &aud_cdevsw);
++		if (aud_cdev_major >= 0) {
++			(void)devfs_make_node(makedev(aud_cdev_major, 0), DEVFS_CHAR,
++			    UID_ROOT, GID_WHEEL, 0666, "bergamota-audio");
++			sysctl_register_oid(&sysctl__kern_bergamota_audio);
++			printf("BERGAMOTA AUDIO: /dev/bergamota-audio (major %d) and kern.bergamota_audio ready\n",
++			    aud_cdev_major);
++		}
++	}
++out:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++bergamota_audio_init(void)
++{
++	if (aud_started || !bergamota_board_joyeuse()) {
++		return;
++	}
++	unsigned stage = 0;
++	(void)PE_parse_boot_argn("bergamotaaudio", &stage, sizeof(stage));
++	if (stage == 0) {
++		return;
++	}
++	aud_started = true;
++	aud_stage = stage;
++	thread_t th;
++	if (kernel_thread_start(aud_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	} else {
++		printf("BERGAMOTA AUDIO: kernel_thread_start failed\n");
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
+diff --git a/bsd/dev/bergamota_ufs.c b/bsd/dev/bergamota_ufs.c
+index 4737c2b..94a8378 100644
+--- a/bsd/dev/bergamota_ufs.c
++++ b/bsd/dev/bergamota_ufs.c
+@@ -78,6 +78,7 @@ extern void bergamota_charger_start(void);
+ extern void bergamota_a630_probe(void);
+ extern void bergamota_sensors_init(void);
+ extern void bergamota_haptic_init(void);
++extern void bergamota_audio_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -1162,6 +1163,7 @@ bergamota_ufs_init(void)
+ 	bergamota80211_init();          /* boot-arg bergamota80211=N (iOS 26 Wi-Fi stand-in), off by default */
+ 	bergamota_sensors_init();         /* boot-arg bergamotasensors=N: /dev/bergamota-sensors, off by default */
+ 	bergamota_haptic_init();          /* joyeuse: boot-arg bergamotahaptic=N / bergamotatorch=1, off by default */
++	bergamota_audio_init();           /* joyeuse: boot-arg bergamotaaudio=N (TAS2562 SmartPA), off by default */
+ 	return 0;
+ }
+ 
+-- 
+2.43.0
+
