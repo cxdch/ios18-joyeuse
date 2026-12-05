@@ -228,7 +228,11 @@ static void note(void)
 /* ---- apps_smmu: stream 0x740 -> identity-mapped stage-1 bank (xnu bergamota_smmu.c) ---- */
 
 #define SMMU_BASE	0x15000000UL
-#define SMMU_SID	0x740u
+#if defined(BOARD_JOYEUSE)
+#define SMMU_SID	0x540u	/* SM7125 ssusb@a600000 (miatoll.dts) */
+#else
+#define SMMU_SID	0x740u	/* SDM845 ssusb@a600000 */
+#endif
 
 static struct {
 	int cb;			/* our context bank, -1 none */

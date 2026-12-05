@@ -63,4 +63,10 @@ fi
   -Dopengl=true -Dgles1=disabled -Dgles2=enabled -Dshared-glapi=enabled -Dvalgrind=disabled -Dlibunwind=disabled -Dzstd=disabled -Dxmlconfig=disabled \
   -Dbuild-tests=false -Dglvnd=disabled -Dlmsensors=disabled -Dgallium-opencl=disabled -Dgallium-rusticl=false -Dshader-cache=disabled -Dprefix=/ > setup-ios.log
 ninja -j"${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}" -C build-ios src/gallium/drivers/freedreno/libbgair.dylib
-ls -l build-ios/src/gallium/drivers/freedreno/libbgair.dylib
+LIBBGAIR="build-ios/src/gallium/drivers/freedreno/libbgair.dylib"
+for rp in $(otool -l "$LIBBGAIR" | awk '/cmd LC_RPATH/{f=1;next} f && $1=="path"{print $2; f=0}'); do
+  [ "$rp" = "@loader_path" ] || install_name_tool -delete_rpath "$rp" "$LIBBGAIR"
+done
+otool -l "$LIBBGAIR" | awk '/cmd LC_RPATH/{f=1;next} f && $1=="path"{print $2; f=0}' | grep -qx "@loader_path" || \
+  install_name_tool -add_rpath "@loader_path" "$LIBBGAIR"
+ls -l "$LIBBGAIR"

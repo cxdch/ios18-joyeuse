@@ -15,7 +15,12 @@ CC="xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=18.0 -isysroo
 BG="$WORK/mesa-air/build-ios/src/gallium/drivers/freedreno/libbgair.dylib"
 mkdir -p "$OUT"
 cp -f "$BG" "$OUT/libbgair.dylib"
-xcrun strip -x "$OUT/libbgair.dylib"      # 9.4 MB instead of 10 MB: large scp transfers over the USB link have dropped
+xcrun strip -x "$OUT/libbgair.dylib"
+for rp in $(otool -l "$OUT/libbgair.dylib" | awk '/cmd LC_RPATH/{f=1;next} f && $1=="path"{print $2; f=0}'); do
+  [ "$rp" = "@loader_path" ] || install_name_tool -delete_rpath "$rp" "$OUT/libbgair.dylib"
+done
+otool -l "$OUT/libbgair.dylib" | awk '/cmd LC_RPATH/{f=1;next} f && $1=="path"{print $2; f=0}' | grep -qx "@loader_path" || \
+  install_name_tool -add_rpath "@loader_path" "$OUT/libbgair.dylib"      # 9.4 MB instead of 10 MB: large scp transfers over the USB link have dropped
 cp -f "$WORK/mesa-air/drm-ios/libdrm.2.arm64e.dylib" "$OUT/libdrm.2.dylib"
 $CC -O1 -g -fno-objc-arc -Wall -Wno-deprecated-declarations -I"$HERE/air" -c "$HERE/src/bgmtl.m" -o "$OUT/bgmtl.o"
 $CC -O1 -g -fno-objc-arc -Wall -Wno-deprecated-declarations -c "$HERE/test/bgmtl_probe.m" -o "$OUT/bgmtl_probe.o"

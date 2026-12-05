@@ -19,6 +19,11 @@ CC="xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=18.0 -isysroo
 B="$OUT/Chlorophyll.bundle"
 rm -rf "$B"; mkdir -p "$B"
 cp -f "$OUT/libbgair.dylib" "$B/libbgair.dylib"
+for rp in $(otool -l "$B/libbgair.dylib" | awk '/cmd LC_RPATH/{f=1;next} f && $1=="path"{print $2; f=0}'); do
+  [ "$rp" = "@loader_path" ] || install_name_tool -delete_rpath "$rp" "$B/libbgair.dylib"
+done
+otool -l "$B/libbgair.dylib" | awk '/cmd LC_RPATH/{f=1;next} f && $1=="path"{print $2; f=0}' | grep -qx "@loader_path" || \
+  install_name_tool -add_rpath "@loader_path" "$B/libbgair.dylib"
 cp -f "$DRM" "$B/libdrm.2.dylib"
 # The bundle's copy of the Chlorophyll classes gets its own names: processes that also load the bgmtl inject (backboardd, the
 # wallpaper poster) would otherwise hold two classes of each name, and a texture of one copy fails the other's class
