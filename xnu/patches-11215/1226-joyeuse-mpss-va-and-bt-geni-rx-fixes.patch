@@ -1,0 +1,583 @@
+From c622b391614dbcab893cb0eb3a8ffa1bfb2d1128 Mon Sep 17 00:00:00 2001
+From: ios18-joyeuse <ios18-joyeuse@local>
+Date: Sun, 6 Dec 2026 14:59:38 +1200
+Subject: [PATCH] joyeuse: move WLAN MMIO off io_submap, fix GENI v2.7 RX
+ packing and WCN3991 BT
+
+---
+ bsd/dev/beryllium_wlan.c | 306 ++++++++++++++++++++++++++++-----------
+ 1 file changed, 225 insertions(+), 81 deletions(-)
+
+diff --git a/bsd/dev/beryllium_wlan.c b/bsd/dev/beryllium_wlan.c
+index 28a5685..13d4457 100644
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -62,6 +62,7 @@ int wl_host_read(const char *part, uint64_t off, void *dst, uint64_t len);
+ #include <sys/random.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
+ extern kern_return_t thread_terminate(thread_t);
+ extern int bergamota_ufs_read_part(const char *name, uint64_t off, void *dst, uint64_t len);
+ extern int bergamota_ufs_part_size(const char *name, uint8_t *lun, uint64_t *bytes);
+@@ -100,6 +101,7 @@ struct wl_fat {
+ 	uint32_t bps, spc, reserved, nfats, rootent, fatsz, ncl;
+ 	uint64_t fat_off, root_off, data_off, cl_bytes;
+ 	uint8_t *fatbuf, *dirbuf;       /* FAT_BUF_MAX / DIR_BUF_MAX: the shared ones, or the caller's own (SLPI, 1154) */
++	bool fat12;
+ };
+ 
+ static uint8_t wl_fatbuf[FAT_BUF_MAX];
+@@ -150,9 +152,10 @@ fat_mount_buf(struct wl_fat *f, const char *part, uint8_t *fatbuf, uint8_t *dirb
+ 	f->cl_bytes = (uint64_t)f->spc * f->bps;
+ 	uint32_t data_sectors = total - (uint32_t)(f->data_off / f->bps);
+ 	f->ncl = data_sectors / f->spc;
+-	if (f->ncl < 4085 || f->ncl > 65524) {
+-		return ENXIO;       /* FAT12 or FAT32 */
++	if (f->ncl == 0 || f->ncl > 65524) {
++		return ENXIO;       /* not FAT12/16 (e.g. FAT32) */
+ 	}
++	f->fat12 = (f->ncl < 4085);
+ 	return WL_PART_READ(part, f->fat_off, f->fatbuf, (uint64_t)f->fatsz * f->bps);
+ }
+ 
+@@ -165,6 +168,15 @@ fat_mount(struct wl_fat *f, const char *part)
+ static uint32_t
+ fat_next(const struct wl_fat *f, uint32_t cl)
+ {
++	if (f->fat12) {
++		uint32_t off = cl + (cl >> 1);
++		if (cl < 2 || cl >= f->ncl + 2 || (uint64_t)off + 1 >= (uint64_t)f->fatsz * f->bps) {
++			return 0xffff;
++		}
++		uint32_t v = le16(f->fatbuf + off);
++		v = (cl & 1) ? (v >> 4) : (v & 0xfffu);
++		return v >= 0xff0u ? 0xffffu : v;
++	}
+ 	if (cl < 2 || cl >= f->ncl + 2 || (cl * 2 + 1) >= (uint64_t)f->fatsz * f->bps) {
+ 		return 0xffff;
+ 	}
+@@ -596,7 +608,7 @@ static struct {
+ 	uint32_t vote_before;           /* GCC_VOTE_WRAP0 before we touched it */
+ 	unsigned os;                    /* UART oversampling: 32, or 16 on QUP >= 2.5 */
+ 	int rcg_row;                    /* ftbl row (or DFS level) currently programmed, -1 = untouched */
+-	bool rcg_saved, rcg_dfs, pins_saved, se_saved;
++	bool rcg_saved, rcg_dfs, pins_saved, se_saved, rx_1byte;
+ 	uint64_t dfs_hz[8];             /* hardware DFS level rates when rcg_dfs is set */
+ 	uint32_t rcg_orig[4];           /* CFG, M, N, D as found */
+ 	uint32_t pin_orig[4];           /* TLMM gpio45-48 ctl words as found */
+@@ -665,29 +677,40 @@ wl_sleep(unsigned ms)
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++/*
++ * 1226: map WLAN/MPSS/SLPI MMIO and SMEM in kernel_map (ml_io_map_unmappable) rather
++ * than the 8 MiB permanent io_submap so ~3.1 MiB of WLAN mappings do not starve later
++ * drivers (e.g. bergamota_touch). Matches 1134's WCE register mapping.
++ */
++static inline vm_offset_t
++wl_io_map(vm_offset_t pa, vm_size_t size)
++{
++	return ml_io_map_unmappable(pa, size, VM_WIMG_IO);
++}
++
+ static bool
+ wl_map(void)
+ {
+ 	if (!wl.gcc) {
+-		wl.gcc = ml_io_map(WL_GCC_PA, WL_GCC_SIZE);
++		wl.gcc = wl_io_map(WL_GCC_PA, WL_GCC_SIZE);
+ 	}
+ 	if (!wl.tlmm) {
+-		wl.tlmm = ml_io_map(wl_tlmm_pa(), 0x50000);
++		wl.tlmm = wl_io_map(wl_tlmm_pa(), 0x50000);
+ 	}
+ 	if (!wl.se) {
+-		wl.se = ml_io_map(wl_se_pa(), 0x4000);
++		wl.se = wl_io_map(wl_se_pa(), 0x4000);
+ 	}
+ 	if (!wl.smmu) {
+-		wl.smmu = ml_io_map(WL_SMMU_PA, 0x1000 + 0x1000);   /* global space: SMR 0x800, S2CR 0xc00 */
++		wl.smmu = wl_io_map(WL_SMMU_PA, 0x1000 + 0x1000);   /* global space: SMR 0x800, S2CR 0xc00 */
+ 	}
+ 	if (!wl.smem) {
+-		wl.smem = ml_io_map(wl_smem_pa(), WL_SMEM_SIZE);
++		wl.smem = wl_io_map(wl_smem_pa(), WL_SMEM_SIZE);
+ 	}
+ 	if (!wl.mutex) {
+-		wl.mutex = ml_io_map(WL_MUTEX_PA, 0x4000);
++		wl.mutex = wl_io_map(WL_MUTEX_PA, 0x4000);
+ 	}
+ 	if (!wl.wrap) {
+-		wl.wrap = ml_io_map(WL_QUP0_PA, 0x1000);        /* optional: version only */
++		wl.wrap = wl_io_map(WL_QUP0_PA, 0x1000);        /* optional: version only */
+ 	}
+ 	return wl.gcc && wl.tlmm && wl.se && wl.smmu && wl.smem && wl.mutex;
+ }
+@@ -1083,7 +1106,6 @@ wl_inventory(void)
+ 
+ extern int bergamota_rpmh_arc_vote(const char *res, bool max);
+ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
+ extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
+ extern void bergamota_log_sync(void);
+ extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
+@@ -2108,7 +2130,7 @@ static bool
+ ms_smp2p_out_setup(void)
+ {
+ 	if (!wl.mutex) {
+-		wl.mutex = ml_io_map(WL_MUTEX_PA, 0x4000);
++		wl.mutex = wl_io_map(WL_MUTEX_PA, 0x4000);
+ 	}
+ 	uint32_t d = ms_smem_alloc(MPSS_SMP2P_OUT_ITEM, SMP2P_ITEM_SIZE);
+ 	if (!d) {
+@@ -7634,7 +7656,7 @@ ms_mpss(unsigned hold_s, bool rmtfs)
+ {
+ 	bool ready = false;
+ 	if (!wl.smem) {
+-		wl.smem = ml_io_map(wl_smem_pa(), WL_SMEM_SIZE);
++		wl.smem = wl_io_map(wl_smem_pa(), WL_SMEM_SIZE);
+ 	}
+ 	if (!ms_step(9, "SMP2P outbound item 428 + modem doorbell (first SMEM write)") || !ms_smp2p_out_setup()) {
+ 		goto done;
+@@ -7853,10 +7875,10 @@ wl_mss_joyeuse(void)
+ 	if (!ms_step(1, "map AOSS QMP, APCS IPC, SMEM")) {
+ 		return;
+ 	}
+-	ms.qmp = ml_io_map(MSS_QMP_PA, 0x1000);
+-	ms.ipc = ml_io_map(wl_apss_shared_pa(), 0x1000);
++	ms.qmp = wl_io_map(MSS_QMP_PA, 0x1000);
++	ms.ipc = wl_io_map(wl_apss_shared_pa(), 0x1000);
+ 	if (!wl.smem) {
+-		wl.smem = ml_io_map(wl_smem_pa(), WL_SMEM_SIZE);
++		wl.smem = wl_io_map(wl_smem_pa(), WL_SMEM_SIZE);
+ 	}
+ 	if (!ms.qmp || !ms.ipc || !wl.smem) {
+ 		printf("BERGAMOTA MSS: joyeuse MMIO mapping failed\n");
+@@ -7988,13 +8010,13 @@ wl_mss(void)
+ 	if (!ms_step(1, "map MMIO (no access)")) {
+ 		return;
+ 	}
+-	ms.q6 = ml_io_map(MSS_QDSP6_PA, 0x1000);
+-	ms.rmb = ml_io_map(MSS_RMB_PA, 0x1000);
+-	ms.aoss = ml_io_map(MSS_AOSS_RESTART_PA, 0x1000);
+-	ms.pdc = ml_io_map(MSS_PDC_RESET_PA, 0x1000);
+-	ms.qmp = ml_io_map(MSS_QMP_PA, 0x1000);
+-	ms.ipc = ml_io_map(MSS_APSS_SHARED_PA, 0x1000);
+-	ms.halt = ml_io_map(MSS_HALT_PA, 0x3000);
++	ms.q6 = wl_io_map(MSS_QDSP6_PA, 0x1000);
++	ms.rmb = wl_io_map(MSS_RMB_PA, 0x1000);
++	ms.aoss = wl_io_map(MSS_AOSS_RESTART_PA, 0x1000);
++	ms.pdc = wl_io_map(MSS_PDC_RESET_PA, 0x1000);
++	ms.qmp = wl_io_map(MSS_QMP_PA, 0x1000);
++	ms.ipc = wl_io_map(MSS_APSS_SHARED_PA, 0x1000);
++	ms.halt = wl_io_map(MSS_HALT_PA, 0x3000);
+ 	if (!ms.q6 || !ms.rmb || !ms.aoss || !ms.pdc || !ms.qmp || !ms.ipc || !ms.halt) {
+ 		printf("BERGAMOTA MSS: MMIO mapping failed\n");
+ 		return;
+@@ -8625,7 +8647,12 @@ wl_flow_diag(const char *label)
+ 	    pin[2], pin[3], wl_rd(wl.se, SE_STATUS), wl_rd(wl.se, SE_RX_FIFO_STATUS));
+ }
+ 
+-/* geni_se_config_packing(8, 4, false, true, true) */
++/*
++ * TX: geni_se_config_packing(8, 4, false, true, false).
++ * RX: on joyeuse (QUP v2.7 0x20070000), trailing 1-3 byte partial words stay stuck in
++ * the 4x8 RX packer in FIFO polling mode; 1x8 RX packing (vec0 start=0 len=7 STOP=1)
++ * commits every received byte immediately to SE_RX_FIFO without waiting for RX stale.
++ */
+ static void
+ wl_packing(void)
+ {
+@@ -8637,8 +8664,14 @@ wl_packing(void)
+ 	uint32_t c0 = cfg[0] | (cfg[1] << 10), c1 = cfg[2] | (cfg[3] << 10);
+ 	wl_wr(wl.se, SE_TX_PACKING0, c0);
+ 	wl_wr(wl.se, SE_TX_PACKING1, c1);
+-	wl_wr(wl.se, SE_RX_PACKING0, c0);
+-	wl_wr(wl.se, SE_RX_PACKING1, c1);
++	wl.rx_1byte = wl_is_joyeuse();
++	if (wl.rx_1byte) {
++		wl_wr(wl.se, SE_RX_PACKING0, (0u << 5) | (7u << 1) | 1u);   /* 1x8: STOP on vec 0 */
++		wl_wr(wl.se, SE_RX_PACKING1, 0u);
++	} else {
++		wl_wr(wl.se, SE_RX_PACKING0, c0);
++		wl_wr(wl.se, SE_RX_PACKING1, c1);
++	}
+ 	wl_wr(wl.se, SE_BYTE_GRAN, 0);
+ }
+ 
+@@ -8688,8 +8721,11 @@ wl_uart_open(void)
+ 	    ~(DMA_TX_IRQ_EN | DMA_RX_IRQ_EN));
+ 	wl_wr(wl.se, SE_DMA_MODE_EN, wl_rd(wl.se, SE_DMA_MODE_EN) & ~1u);
+ 	wl_packing();
+-	wl_wr(wl.se, SE_RX_WM, 2);
++	wl_wr(wl.se, SE_RX_WM, wl.rx_1byte ? 1u : 2u);
+ 	wl_wr(wl.se, SE_RX_RFR_WM, wl.rx_depth - 2);
++	wl_wr(wl.se, SE_M_IRQ_EN, wl_rd(wl.se, SE_M_IRQ_EN) | M_CMD_DONE | M_CMD_ABORT);
++	wl_wr(wl.se, SE_S_IRQ_EN, wl_rd(wl.se, SE_S_IRQ_EN) | S_CMD_DONE | S_RX_FIFO_RD_ERR |
++	    S_RX_FIFO_WR_ERR | S_RX_FIFO_WATERMARK | S_RX_FIFO_LAST);
+ 	wl_wr(wl.se, SE_UART_RX_STALE, 160);          /* DEFAULT_BITS_PER_CHAR * STALE_TIMEOUT */
+ 	wl_wr(wl.se, SE_UART_TX_WORD_LEN, 8);
+ 	wl_wr(wl.se, SE_UART_RX_WORD_LEN, 8);
+@@ -8699,14 +8735,23 @@ wl_uart_open(void)
+ 	wl_wr(wl.se, SE_UART_RX_TRANS_CFG, 0);
+ 	wl_wr(wl.se, SE_UART_TX_TRANS_CFG, UART_CTS_MASK);    /* flow control off */
+ 	wl_wr(wl.se, SE_UART_MANUAL_RFR, 0);
++	printf("BERGAMOTA WLAN: UART open: fw %#x tx_depth %u rx_depth %u rx_packing %s\n",
++	    fw, wl.tx_depth, wl.rx_depth, wl.rx_1byte ? "1x8" : "4x8");
+ 	return true;
+ }
+ 
++static void wl_rx_stop(void);
++
+ static void
+ wl_rx_start(void)
+ {
++	if (wl_rd(wl.se, SE_STATUS) & (1u << 12)) {
++		wl_rx_stop();
++	}
+ 	wl.rx_st = 0;
+ 	wl_wr(wl.se, SE_S_IRQ_CLEAR, 0xffffffffu);
++	wl_wr(wl.se, SE_S_IRQ_EN, wl_rd(wl.se, SE_S_IRQ_EN) | S_CMD_DONE | S_RX_FIFO_RD_ERR |
++	    S_RX_FIFO_WR_ERR | S_RX_FIFO_WATERMARK | S_RX_FIFO_LAST);
+ 	wl_wr(wl.se, SE_S_CMD0, UART_START_READ << 27);
+ }
+ 
+@@ -8810,9 +8855,13 @@ wl_rx_poll(void)
+ 	if (!words) {
+ 		return;
+ 	}
+-	uint32_t bytes = 4 * (words - 1);
+-	uint32_t lastv = (st >> 28) & 7;
+-	bytes += ((st >> 31) && lastv) ? lastv : 4;
++	uint32_t bytes;
++	if (wl.rx_1byte) {
++		bytes = words;
++	} else {
++		uint32_t lastv = (st >> 28) & 7;
++		bytes = 4 * (words - 1) + (((st >> 31) && lastv) ? lastv : 4);
++	}
+ 	wl.xs_bytes += bytes;
+ 	if (bytes > wl.xs_maxburst) {
+ 		wl.xs_maxburst = bytes;
+@@ -8822,13 +8871,15 @@ wl_rx_poll(void)
+ 	}
+ 	uint8_t raw[32];
+ 	unsigned nraw = 0, total = bytes;
++	unsigned bpw = wl.rx_1byte ? 1u : 4u;
+ 	for (uint32_t w = 0; w < words; w++) {
+ 		uint32_t v = wl_rd(wl.se, SE_RX_FIFO);
+-		for (unsigned k = 0; k < 4 && bytes; k++, bytes--) {
++		for (unsigned k = 0; k < bpw && bytes; k++, bytes--) {
++			uint8_t b = (uint8_t)(v >> (8 * k));
+ 			if (nraw < sizeof(raw)) {
+-				raw[nraw++] = (uint8_t)(v >> (8 * k));
++				raw[nraw++] = b;
+ 			}
+-			wl_rx_feed((uint8_t)(v >> (8 * k)));
++			wl_rx_feed(b);
+ 		}
+ 	}
+ 	if (wl.raw_budget) {
+@@ -9184,6 +9235,8 @@ wl_evt_drain(const char *ctx)
+ #define QCA_EDL_TAG_ID_HCI              17u
+ #define QCA_EDL_TAG_ID_DEEP_SLEEP       27u
+ #define QCA_TLV_TYPE_PATCH              1u
++#define QCA_DISABLE_LOGGING_OPCODE      0xfc17u
++#define QCA_DISABLE_LOGGING_SUB_OP      0x14u
+ #define QCA_WCN3991_SOC_ID              0x40014320u
+ #define WL_BT_FW_PATCH                  "crbtfw21.tlv"  /* fallback names (Android's, rom 2.1) */
+ #define WL_BT_FW_NVM                    "crnv21.bin"
+@@ -9210,15 +9263,25 @@ wl_qca_read_version(struct wl_qca_ver *v, const char *label)
+ 		return false;
+ 	}
+ 	wl_print_hex(label, rsp, rlen);
+-	/* rsp: evt, len, edl.cresp, edl.rtype, product_id le32, patch_ver le16, rom_ver le16, soc_id le32 */
+-	if (rsp[0] != 0xff || rlen < 16 || rsp[2] != QCA_EDL_CMD_REQ_RES_EVT || rsp[3] != QCA_EDL_APP_VER_RES_EVT) {
++	/*
++	 * btqca.c qca_read_soc_version():
++	 *   WCN3990: VSE (0xff), rlen >= 16, rsp[2]=0 (cresp), rsp[3]=0x02 (APP_VER_RES), ver at rsp+4.
++	 *   WCN3991: CC  (0x0e), rlen >= 20, rsp[5]=0 (cresp), rsp[6]=0x19 (PATCH_VER_REQ), rsp[7]=len, ver at rsp+8.
++	 */
++	const uint8_t *vp = NULL;
++	if (rsp[0] == 0xff && rlen >= 16 && rsp[2] == QCA_EDL_CMD_REQ_RES_EVT && rsp[3] == QCA_EDL_APP_VER_RES_EVT) {
++		vp = rsp + 4;
++	} else if (rsp[0] == 0x0e && rlen >= 20 && rsp[5] == QCA_EDL_CMD_REQ_RES_EVT &&
++	    rsp[6] == QCA_EDL_PATCH_VER_REQ_CMD) {
++		vp = rsp + 8;
++	} else {
+ 		printf("BERGAMOTA WLAN: QCA %s: not a version response\n", label);
+ 		return false;
+ 	}
+-	v->product_id = le32(rsp + 4);
+-	v->patch_ver = le16(rsp + 8);
+-	v->rom_ver = le16(rsp + 10);
+-	v->soc_id = le32(rsp + 12);
++	v->product_id = le32(vp + 0);
++	v->patch_ver = le16(vp + 4);
++	v->rom_ver = le16(vp + 6);
++	v->soc_id = le32(vp + 8);
+ 	/* btqca.c: upper 2 bytes from the SoC id, lower 2 bytes the ROM version */
+ 	v->soc_ver = (v->soc_id << 16) | v->rom_ver;
+ 	/* qca_uart_setup(): rom_ver = ((soc_ver & 0x0f00) >> 4) | (soc_ver & 0x0f) */
+@@ -9381,7 +9444,7 @@ wl_nvm_scan_at(const uint8_t *d, size_t limit, unsigned start, struct wl_nvm_sca
+  * unless bergamotabtibs=1 the two bits are cleared instead.
+  */
+ static bool
+-wl_qca_nvm_edit(uint8_t *fw, size_t size, int baud_code)
++wl_qca_nvm_edit(uint8_t *fw, size_t size, int baud_code, bool is_wcn3991)
+ {
+ 	if (size < 16) {
+ 		printf("BERGAMOTA WLAN: BT fw NVM: only %u bytes\n", (unsigned)size);
+@@ -9414,9 +9477,16 @@ wl_qca_nvm_edit(uint8_t *fw, size_t size, int baud_code)
+ 		uint8_t *t = fw + s->idx17 + 12;
+ 		uint8_t old0 = t[0], old1 = t[1], old2 = t[2];
+ 		t[0] = wl.bt_ibs ? (t[0] | 0x80) : (t[0] & ~0x80);
+-		t[2] = (uint8_t)baud_code;
+-		printf("BERGAMOTA WLAN: BT fw NVM: HCI tag: data[0] %#04x -> %#04x (IBS %s), data[1] %#04x kept, "
+-		    "data[2] (baud) %#04x -> %#04x\n", old0, t[0], wl.bt_ibs ? "on" : "off", old1, old2, t[2]);
++		if (is_wcn3991) {
++			t[1] = (uint8_t)baud_code;
++			printf("BERGAMOTA WLAN: BT fw NVM: HCI tag (WCN3991): data[0] %#04x -> %#04x (IBS %s), "
++			    "data[1] (baud) %#04x -> %#04x, data[2] %#04x kept\n", old0, t[0],
++			    wl.bt_ibs ? "on" : "off", old1, t[1], old2);
++		} else {
++			t[2] = (uint8_t)baud_code;
++			printf("BERGAMOTA WLAN: BT fw NVM: HCI tag: data[0] %#04x -> %#04x (IBS %s), data[1] %#04x kept, "
++			    "data[2] (baud) %#04x -> %#04x\n", old0, t[0], wl.bt_ibs ? "on" : "off", old1, old2, t[2]);
++		}
+ 	} else {
+ 		printf("BERGAMOTA WLAN: BT fw NVM: no HCI tag 17, baud not patched\n");
+ 	}
+@@ -9441,7 +9511,7 @@ wl_qca_nvm_edit(uint8_t *fw, size_t size, int baud_code)
+  * {cresp 0, rtype 4, result}; mode 1 waits for the command complete instead.
+  */
+ static bool
+-wl_qca_send_tlv(const char *what, const uint8_t *fw, size_t size, unsigned mode)
++wl_qca_send_tlv(const char *what, const uint8_t *fw, size_t size, unsigned mode, bool is_wcn3991)
+ {
+ 	unsigned total = (unsigned)((size + QCA_MAX_SIZE_PER_TLV_SEGMENT - 1) / QCA_MAX_SIZE_PER_TLV_SEGMENT);
+ 	unsigned seg = 0, next_pct = 10;
+@@ -9468,16 +9538,31 @@ wl_qca_send_tlv(const char *what, const uint8_t *fw, size_t size, unsigned mode)
+ 			goto fail;
+ 		}
+ 		if (m == 0 || m == 2) {
+-			if (wl_hci_wait(QCA_EDL_PATCH_CMD_OPCODE, WL_EVT_VSE, rsp, &rlen, last ? 10000 : 2000)) {
+-				printf("BERGAMOTA WLAN: BT fw %s: segment %u/%u: no vendor event\n", what, seg + 1, total);
+-				goto fail;
+-			}
+-			if (rlen < 5 || rsp[2] != QCA_EDL_CMD_REQ_RES_EVT || rsp[3] != QCA_EDL_TVL_DNLD_RES_EVT ||
+-			    rsp[4] != 0) {
+-				printf("BERGAMOTA WLAN: BT fw %s: segment %u/%u: TLV with invalid response or error status\n",
+-				    what, seg + 1, total);
+-				wl_print_hex("segment vendor event", rsp, rlen);
+-				goto fail;
++			if (is_wcn3991) {
++				/* btqca.c qca_tlv_send_segment(): WCN3991 acks via CC {cresp=0, rtype=0x1e} */
++				if (wl_hci_wait(QCA_EDL_PATCH_CMD_OPCODE, WL_EVT_CC, rsp, &rlen, last ? 10000 : 2000)) {
++					printf("BERGAMOTA WLAN: BT fw %s: segment %u/%u: no WCN3991 command complete\n", what, seg + 1, total);
++					goto fail;
++				}
++				if (rsp[0] != 0x0e || rlen < 7 || rsp[5] != QCA_EDL_CMD_REQ_RES_EVT ||
++				    rsp[6] != QCA_EDL_PATCH_TLV_REQ_CMD) {
++					printf("BERGAMOTA WLAN: BT fw %s: segment %u/%u: WCN3991 TLV error response\n",
++					    what, seg + 1, total);
++					wl_print_hex("segment cc event", rsp, rlen);
++					goto fail;
++				}
++			} else {
++				if (wl_hci_wait(QCA_EDL_PATCH_CMD_OPCODE, WL_EVT_VSE, rsp, &rlen, last ? 10000 : 2000)) {
++					printf("BERGAMOTA WLAN: BT fw %s: segment %u/%u: no vendor event\n", what, seg + 1, total);
++					goto fail;
++				}
++				if (rlen < 5 || rsp[2] != QCA_EDL_CMD_REQ_RES_EVT || rsp[3] != QCA_EDL_TVL_DNLD_RES_EVT ||
++				    rsp[4] != 0) {
++					printf("BERGAMOTA WLAN: BT fw %s: segment %u/%u: TLV with invalid response or error status\n",
++					    what, seg + 1, total);
++					wl_print_hex("segment vendor event", rsp, rlen);
++					goto fail;
++				}
+ 			}
+ 		} else if (m == 1 && cc_wait) {
+ 			if (wl_hci_wait(QCA_EDL_PATCH_CMD_OPCODE, WL_EVT_CC, rsp, &rlen, 100)) {
+@@ -9513,24 +9598,73 @@ fail:
+ 	return false;
+ }
+ 
+-/* Linux name first, then Android's file names */
++/* Load a BT firmware file from the Android bluetooth UFS partition (FAT12/16). */
+ static bool
+-wl_qca_fw_load(const char *name, const char *fallback, void **buf, size_t *len)
++wl_qca_fw_load_part(const char *name, void **buf, size_t *len)
+ {
+-	if (bergamota_a630_fw_get(NULL, name, buf, len)) {
+-		printf("BERGAMOTA WLAN: BT fw: loaded %s (%u bytes)\n", name, (unsigned)*len);
+-		return true;
+-	}
+-	if (strcmp(name, fallback) == 0) {
+-		printf("BERGAMOTA WLAN: BT fw: %s not found in /usr/standalone/firmware/bergamota/\n", name);
+-		return false;
++	static const char *const parts[] = { "bluetooth", "bluetooth_a" };
++	struct wl_fat bf;
++	char path[64];
++	uint32_t cl = 0, sz = 0;
++
++	for (unsigned pi = 0; pi < sizeof(parts) / sizeof(parts[0]); pi++) {
++		if (fat_mount(&bf, parts[pi]) != 0) {
++			continue;
++		}
++		for (unsigned sub = 0; sub < 2; sub++) {
++			if (sub == 0) {
++				snprintf(path, sizeof(path), "image/%s", name);
++			} else {
++				snprintf(path, sizeof(path), "%s", name);
++			}
++			if (fat_open(&bf, path, &cl, &sz) == 0 && sz > 0 && sz <= 2u * 1024u * 1024u) {
++				void *p = kalloc_data(sz, Z_WAITOK);
++				if (!p) {
++					return false;
++				}
++				if (fat_read_chain(&bf, cl, 0, p, sz) == 0) {
++					*buf = p;
++					*len = sz;
++					printf("BERGAMOTA WLAN: BT fw: loaded %s from UFS %s:%s (%u bytes)\n",
++					    name, parts[pi], path, sz);
++					return true;
++				}
++				kfree_data(p, sz);
++			}
++		}
+ 	}
+-	printf("BERGAMOTA WLAN: BT fw: %s not found, falling back to %s\n", name, fallback);
+-	if (bergamota_a630_fw_get(NULL, fallback, buf, len)) {
+-		printf("BERGAMOTA WLAN: BT fw: loaded %s (%u bytes)\n", fallback, (unsigned)*len);
+-		return true;
++	return false;
++}
++
++/* Rootfs first, then UFS bluetooth partition; optional alt name and fallback. */
++static bool
++wl_qca_fw_load(const char *name, const char *alt, const char *fallback, void **buf, size_t *len)
++{
++	const char *cands[3] = { name, alt, fallback };
++	for (unsigned i = 0; i < 3; i++) {
++		const char *fn = cands[i];
++		if (!fn) {
++			continue;
++		}
++		bool dup = false;
++		for (unsigned j = 0; j < i; j++) {
++			if (cands[j] && strcmp(cands[j], fn) == 0) {
++				dup = true;
++				break;
++			}
++		}
++		if (dup) {
++			continue;
++		}
++		if (bergamota_a630_fw_get(NULL, fn, buf, len)) {
++			printf("BERGAMOTA WLAN: BT fw: loaded %s (%u bytes)\n", fn, (unsigned)*len);
++			return true;
++		}
++		if (wl_qca_fw_load_part(fn, buf, len)) {
++			return true;
++		}
+ 	}
+-	printf("BERGAMOTA WLAN: BT fw: %s not found either\n", fallback);
++	printf("BERGAMOTA WLAN: BT fw: %s not found in rootfs or UFS bluetooth partition\n", name);
+ 	return false;
+ }
+ 
+@@ -9607,32 +9741,36 @@ wl_bt_post_nvm_reset(uint8_t *rsp, unsigned *rlen)
+ static bool
+ wl_bt_fw(const struct wl_qca_ver *v)
+ {
+-	char pname[32], nname[32];
++	char pname[32], nname[32], nalt[32];
+ 	void *pbuf = NULL, *nbuf = NULL;
+ 	size_t plen = 0, nlen = 0;
+ 	unsigned mode = 0, div = 0;
+ 	uint8_t rsp[48];
+ 	unsigned rlen = 0;
+ 	bool ok = false;
++	bool is_wcn3991 = (v->soc_id == QCA_WCN3991_SOC_ID);
+ 	int err;
+ 
+ 	snprintf(pname, sizeof(pname), "crbtfw%02x.tlv", v->rom);
+-	snprintf(nname, sizeof(nname), v->soc_id == QCA_WCN3991_SOC_ID ? "crnv%02xu.bin" : "crnv%02x.bin", v->rom);
+-	printf("BERGAMOTA WLAN: BT fw: btqca.c names for WCN3990 soc_ver %#010x: qca/%s, qca/%s%s\n", v->soc_ver, pname,
+-	    nname, (!strcmp(pname, WL_BT_FW_PATCH) && !strcmp(nname, WL_BT_FW_NVM)) ? " (same as the Android files)" :
++	snprintf(nname, sizeof(nname), is_wcn3991 ? "crnv%02xu.bin" : "crnv%02x.bin", v->rom);
++	snprintf(nalt, sizeof(nalt), "crnv%02x.bin", v->rom);
++	printf("BERGAMOTA WLAN: BT fw: btqca.c names for %s soc_ver %#010x: qca/%s, qca/%s%s\n",
++	    is_wcn3991 ? "WCN3991" : "WCN3990", v->soc_ver, pname, nname,
++	    (!strcmp(pname, WL_BT_FW_PATCH) && !strcmp(nname, WL_BT_FW_NVM)) ? " (same as the Android files)" :
+ 	    " (differs from the Android files crbtfw21.tlv/crnv21.bin)");
+ 	int oper_code = wl_qca_baud_code(wl.bt_baud);
+ 	if (oper_code < 0 || wl_pick_row(wl.bt_baud, &div) < 0) {
+ 		printf("BERGAMOTA WLAN: BT fw: bergamotabtbaud=%u has no QCA code or no exact S6 rate: no download\n", wl.bt_baud);
+ 		return false;
+ 	}
+-	if (!wl_qca_fw_load(pname, WL_BT_FW_PATCH, &pbuf, &plen) || !wl_qca_fw_load(nname, WL_BT_FW_NVM, &nbuf, &nlen)) {
++	if (!wl_qca_fw_load(pname, NULL, is_wcn3991 ? NULL : WL_BT_FW_PATCH, &pbuf, &plen) ||
++	    !wl_qca_fw_load(nname, is_wcn3991 ? nalt : NULL, is_wcn3991 ? NULL : WL_BT_FW_NVM, &nbuf, &nlen)) {
+ 		printf("BERGAMOTA WLAN: BT fw: firmware files not available: no download\n");
+ 		goto out;
+ 	}
+ 	/* NVM baud tag: the speed the controller will find itself at after the NVM (Linux: the operating speed) */
+ 	unsigned dl_baud = wl.bt_fast ? wl.bt_baud : 115200;
+-	if (!wl_qca_patch_check(pbuf, plen, &mode) || !wl_qca_nvm_edit(nbuf, nlen, wl_qca_baud_code(dl_baud))) {
++	if (!wl_qca_patch_check(pbuf, plen, &mode) || !wl_qca_nvm_edit(nbuf, nlen, wl_qca_baud_code(dl_baud), is_wcn3991)) {
+ 		goto out;
+ 	}
+ 	printf("BERGAMOTA WLAN: BT fw: patch version in file %#06x, in controller %#06x\n", le16((uint8_t *)pbuf + 20),
+@@ -9640,13 +9778,19 @@ wl_bt_fw(const struct wl_qca_ver *v)
+ 	if (wl.bt_fast && !wl_qca_set_baud(wl.bt_baud)) {
+ 		goto out;
+ 	}
+-	if (!wl_qca_send_tlv("patch", pbuf, plen, mode)) {
++	if (!wl_qca_send_tlv("patch", pbuf, plen, mode, is_wcn3991)) {
+ 		goto out;
+ 	}
+ 	wl_sleep(10);           /* "give the controller some time to get ready to receive the NVM" */
+-	if (!wl_qca_send_tlv("NVM", nbuf, nlen, 0)) {
++	if (!wl_qca_send_tlv("NVM", nbuf, nlen, 0, is_wcn3991)) {
+ 		goto out;
+ 	}
++	if (is_wcn3991) {
++		/* btqca.c qca_disable_soc_logging(): disable WCN3991 SoC debug logging before reset */
++		static const uint8_t dlog[2] = { QCA_DISABLE_LOGGING_SUB_OP, 0x00 };
++		int derr = wl_hci_cmd(QCA_DISABLE_LOGGING_OPCODE, dlog, sizeof(dlog), rsp, &rlen, 1000);
++		printf("BERGAMOTA WLAN: BT fw: WCN3991 disable_soc_logging -> %d\n", derr);
++	}
+ 	printf("BERGAMOTA WLAN: BT fw: waiting %u ms after the NVM (bergamotabtnvmdelay; Linux: none)\n", wl.bt_nvmdelay);
+ 	wl_sleep(wl.bt_nvmdelay);
+ 	wl.raw_budget = 40;     /* log the raw RX bytes (with timestamps) around the reset and the wake-up */
+@@ -10745,7 +10889,7 @@ sl_inventory(void)
+ 	printf("BERGAMOTA SLPI: mdt verdict: %s\n", fits ? "loadable into the carve-out" : "NOT loadable (see above)");
+ 	bergamota_log_sync();
+ 	/* 3. SMEM */
+-	wl.smem = wl.smem ? wl.smem : ml_io_map(WL_SMEM_PA, WL_SMEM_SIZE);
++	wl.smem = wl.smem ? wl.smem : wl_io_map(WL_SMEM_PA, WL_SMEM_SIZE);
+ 	if (!wl.smem) {
+ 		printf("BERGAMOTA SLPI: SMEM mapping failed\n");
+ 		return;
+@@ -13568,11 +13712,11 @@ sl_boot(void)
+ 	if (!sl_step(1, "map SMEM, TCSR mutex, AOSS QMP, APCS doorbells")) {
+ 		return;
+ 	}
+-	wl.smem = wl.smem ? wl.smem : ml_io_map(WL_SMEM_PA, WL_SMEM_SIZE);
+-	wl.mutex = wl.mutex ? wl.mutex : ml_io_map(WL_MUTEX_PA, 0x4000);
++	wl.smem = wl.smem ? wl.smem : wl_io_map(WL_SMEM_PA, WL_SMEM_SIZE);
++	wl.mutex = wl.mutex ? wl.mutex : wl_io_map(WL_MUTEX_PA, 0x4000);
+ 	/* with Wi-Fi up these exist already (the modem stage mapped them): never replace a pointer the other thread uses */
+-	ms.qmp = ms.qmp ? ms.qmp : ml_io_map(MSS_QMP_PA, 0x1000);
+-	ms.ipc = ms.ipc ? ms.ipc : ml_io_map(MSS_APSS_SHARED_PA, 0x1000);
++	ms.qmp = ms.qmp ? ms.qmp : wl_io_map(MSS_QMP_PA, 0x1000);
++	ms.ipc = ms.ipc ? ms.ipc : wl_io_map(MSS_APSS_SHARED_PA, 0x1000);
+ 	if (!wl.smem || !wl.mutex || !ms.qmp || !ms.ipc) {
+ 		printf("BERGAMOTA SLPI: MMIO mapping failed\n");
+ 		return;
+-- 
+2.43.0
+
