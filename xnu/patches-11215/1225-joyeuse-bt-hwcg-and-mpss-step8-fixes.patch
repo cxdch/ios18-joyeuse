@@ -1,0 +1,285 @@
+From c46b94dd9242d6254c8de1902638fb94813ab847 Mon Sep 17 00:00:00 2001
+From: ios18-joyeuse <ios18-joyeuse@local>
+Date: Sun, 6 Dec 2026 12:46:16 +1200
+Subject: [PATCH] joyeuse: fix WCN3990 BT s_ahb HWCG and harden MPSS step 8
+ (PMIC5 3304mV, rfclka2, rmtfs order/NC zero, pd-mapper)
+
+---
+ bsd/dev/beryllium_wlan.c | 108 ++++++++++++++++++++++++++++++---------
+ 1 file changed, 85 insertions(+), 23 deletions(-)
+
+diff --git a/bsd/dev/beryllium_wlan.c b/bsd/dev/beryllium_wlan.c
+index 76eb208..28a5685 100644
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -701,6 +701,18 @@ cbcr_on(uint32_t off)
+ 	return v != 0xffffffffu && !(v & (1u << 31));
+ }
+ 
++/*
++ * Linux clk-branch.c clk_branch_in_hwcg_mode(): when HW_CTL (bit 1) is set on a
++ * hardware-clock-gated branch (gcc-sc7180.c gcc_qupv3_wrap_0_s_ahb_clk at 0x17008,
++ * .hwcg_bit = 1, reading 0x8000000a at idle), CLK_OFF stays 1 without bus traffic.
++ */
++static bool
++cbcr_hwcg_ok(uint32_t off)
++{
++	uint32_t v = wl_rd(wl.gcc, off);
++	return v != 0xffffffffu && (!(v & (1u << 31)) || (v & (1u << 1)));
++}
++
+ static void
+ wl_dump_gcc(void)
+ {
+@@ -713,7 +725,7 @@ wl_dump_gcc(void)
+ 	for (unsigned i = 0; i < sizeof(clk) / sizeof(clk[0]); i++) {
+ 		uint32_t v = wl_rd(wl.gcc, clk[i].off);
+ 		printf("BERGAMOTA WLAN: GCC %-18s CBCR %#x = %#010x (%s)\n", clk[i].name, clk[i].off, v,
+-		    (v & (1u << 31)) ? "off" : "on");
++		    !(v & (1u << 31)) ? "on" : (v & (1u << 1)) ? "hwcg" : "off");
+ 	}
+ 	printf("BERGAMOTA WLAN: GCC vote %#x=%#x 0x52004=%#x (mss_gpll0_div bit17)\n",
+ 	    wl_gcc_vote_wrap0(), wl_rd(wl.gcc, wl_gcc_vote_wrap0()), wl_rd(wl.gcc, 0x52004));
+@@ -782,7 +794,7 @@ wl_dump_gpio(void)
+ static bool
+ wl_se_clocks_ok(void)
+ {
+-	return cbcr_on(CBCR_M_AHB) && cbcr_on(CBCR_S_AHB) && cbcr_on(wl_cbcr_se());
++	return cbcr_on(CBCR_M_AHB) && cbcr_hwcg_ok(CBCR_S_AHB) && cbcr_on(wl_cbcr_se());
+ }
+ 
+ static void
+@@ -1075,6 +1087,15 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, u
+ extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
+ extern void bergamota_log_sync(void);
+ extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
++static void ms_zero_nc(volatile uint8_t *p, uint64_t n);
++
++static void
++wl_log_flush(const char *tag)
++{
++	printf("BERGAMOTA WLAN: [sync] %s\n", tag);
++	wl_sleep(2);
++	bergamota_log_sync();
++}
+ extern void pmap_set_cache_attributes(ppnum_t, unsigned int);
+ 
+ static struct {
+@@ -1233,7 +1254,7 @@ ms_assign_list_u(const char *what, uint64_t pa, uint64_t size, const uint32_t *s
+ 	if (nsrc == 0 || nsrc > 3 || ndst == 0 || ndst > 3) {
+ 		return false;
+ 	}
+-	bzero(buf, PAGE_SIZE);
++	ms_zero_nc(buf, PAGE_SIZE);
+ 	for (unsigned k = 0; k < nsrc; k++) {
+ 		*(volatile uint32_t *)(buf + 4 * k) = src[k];
+ 	}
+@@ -1248,12 +1269,13 @@ ms_assign_list_u(const char *what, uint64_t pa, uint64_t size, const uint32_t *s
+ 	ext[1] = buf_pa + 128;          /* args[4] = dest */
+ 	ext[2] = 24 * ndst;             /* args[5] = dest size */
+ 	ext[3] = 0;                     /* args[6] */
++	bergamota_dma_sync_va(buf, PAGE_SIZE);
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	const struct ms_scm in = { { 0x42000c16ull, 0x1117, buf_pa + 64, 16, buf_pa, buf_pa + 256, 0 } };
+ 	struct ms_scm out;
+ 	if (nsrc == 1 && ndst == 1) {
+-		printf("BERGAMOTA MSS: hyp-assign %s %#llx+%#llx vmid %u -> %u perm %u\n", what, pa, size, src[0],
+-		    dst[0], perm[0]);
++		printf("BERGAMOTA MSS: hyp-assign %s %#llx+%#llx vmid %u -> %u perm %u (buf %#llx)\n", what, pa, size, src[0],
++		    dst[0], perm[0], buf_pa);
+ 	} else {
+ 		char from[24], to[64];
+ 		uint32_t fl = 0, tl = 0;
+@@ -1263,8 +1285,9 @@ ms_assign_list_u(const char *what, uint64_t pa, uint64_t size, const uint32_t *s
+ 		for (unsigned k = 0; k < ndst; k++) {
+ 			tl += (uint32_t)snprintf(to + tl, sizeof(to) - tl, "%s%u perm %u", k ? " + " : "", dst[k], perm[k]);
+ 		}
+-		printf("BERGAMOTA MSS: hyp-assign %s %#llx+%#llx vmid %s -> %s\n", what, pa, size, from, to);
++		printf("BERGAMOTA MSS: hyp-assign %s %#llx+%#llx vmid %s -> %s (buf %#llx)\n", what, pa, size, from, to, buf_pa);
+ 	}
++	wl_sleep(2);
+ 	bergamota_log_sync();
+ 	bool done = ms_scm_call(&in, &out);
+ 	printf("BERGAMOTA MSS: hyp-assign %s: completed=%d status=%d result=%d\n", what, done, (int32_t)out.a[0],
+@@ -3632,7 +3655,7 @@ static const struct {
+ 	{ "msm/adsp/audio_pd", 74, { "avs/audio", NULL } },
+ 	{ "msm/adsp/root_pd", 74, { NULL } },
+ 	{ "msm/cdsp/root_pd", 76, { NULL } },
+-	{ "msm/modem/root_pd", 180, { NULL } },
++	{ "msm/modem/root_pd", 180, { "gps/gps_service", "tms/pdr_enabled", NULL } },
+ 	{ "msm/modem/wlan_pd", 180, { "kernel/elf_loader", "wlan/fw", NULL } },
+ 	{ "msm/slpi/root_pd", 90, { NULL } },
+ 	{ "msm/slpi/sensor_pd", 90, { NULL } },
+@@ -3869,9 +3892,9 @@ wf_rails(void)
+ 	static const struct { const char *res; unsigned mv; } r_be[] = {
+ 		{ "ldoa5", 800 }, { "ldoa7", 1800 }, { "ldoa17", 1304 }, { "ldoa25", 3300 }, { "ldoa23", 3300 },
+ 	};
+-	/* miatoll.dts qcom,icnss@18800000: vdd-cx-mx = ldoa9 @ 640 mV (0x9c400 uV) */
++	/* miatoll.dts qcom,icnss@18800000: vdd-cx-mx = ldoa9 @ 640 mV; PMIC5 LDO step is 8 mV (3304 inside 3000..3312 mV) */
+ 	static const struct { const char *res; unsigned mv; } r_joy[] = {
+-		{ "ldoa9", 640 }, { "ldoc1", 1800 }, { "ldoc2", 1304 }, { "ldoc10", 3300 }, { "ldoc11", 3300 },
++		{ "ldoa9", 640 }, { "ldoc1", 1800 }, { "ldoc2", 1304 }, { "ldoc10", 3304 }, { "ldoc11", 3304 },
+ 	};
+ 	const bool joy = wl_is_joyeuse();
+ 	const unsigned nr = joy ? (unsigned)(sizeof(r_joy) / sizeof(r_joy[0])) :
+@@ -3882,6 +3905,11 @@ wf_rails(void)
+ 	for (unsigned k = 0; ok && k < nr; k++) {
+ 		const char *res = joy ? r_joy[k].res : r_be[k].res;
+ 		unsigned mv = joy ? r_joy[k].mv : r_be[k].mv;
++		if (joy) {
++			printf("BERGAMOTA IPC: wlfw: voting rail %s %u mV\n", res, mv);
++			wl_sleep(2);
++			bergamota_log_sync();
++		}
+ 		int err = bergamota_rpmh_vreg_set(res, mv, true);
+ 		lp += (uint32_t)snprintf(log + lp, sizeof(log) - lp, " %s=%d", res, err);
+ 		lp = MIN(lp, (uint32_t)sizeof(log) - 1);
+@@ -3890,17 +3918,26 @@ wf_rails(void)
+ 	}
+ 	printf("BERGAMOTA IPC: wlfw: WCN3990 rails voted on:%s%s\n", log, ok ? "" : ": FAILED, no WLFW client (ath10k probe fails)");
+ 	/*
+-	 * bergamotarfclk=1: then the reference clock, as ath10k_hw_power_on() enables cxo_ref_clk_pin (RPMH_RF_CLK2) right
+-	 * after the regulators. Off by default to compare scans with and without it (boot 47 had none).
++	 * bergamotarfclk=1: reference clock (RPMH_RF_CLK2) right after regulators on SDM845.
++	 * Neither miatoll.dts (icnss) nor sc7180.dtsi (&wifi) wires rfclka2, so default off on joyeuse.
+ 	 */
+-	int rfclk = wl_gate("bergamotarfclk");
++	int rfclk = joy ? 0 : wl_gate("bergamotarfclk");
++	if (joy) {
++		(void)PE_parse_boot_argn("bergamotarfclk", &rfclk, sizeof(rfclk));
++	}
+ 	if (ok && rfclk == 1) {
++		if (joy) {
++			wl_log_flush("wlfw: rfclka2");
++		}
+ 		int err = bergamota_rpmh_rfclk_enable("rfclka2");
+ 		printf("BERGAMOTA IPC: wlfw: RF reference clock rfclka2 -> %d%s\n", err,
+ 		    (joy && err == ENODEV) ? " (absent in cmd-db, optional on joyeuse)" : "");
+ 		ipc_note(" rfclk %d;", err);
+ 		ok = (err == 0) || (joy && err == ENODEV);
+ 	}
++	if (joy) {
++		wl_log_flush("wlfw: rails done");
++	}
+ 	return ok;
+ }
+ 
+@@ -4106,9 +4143,11 @@ static bool
+ wce_prepare(void)
+ {
+ 	unsigned sid0 = wl_wlan_sid();
++	wl_log_flush("wce: smmu map");
+ 	int e0 = bergamota_smmu_map_sid(sid0), e1 = bergamota_smmu_map_sid(sid0 + 1u);
+ 	printf("BERGAMOTA IPC: wce: apps_smmu WLAN streams %#x -> %d, %#x -> %d (0 = identity bank)\n",
+ 	    sid0, e0, sid0 + 1u, e1);
++	wl_log_flush("wce: smmu mapped");
+ 	if (e0 || e1) {
+ 		return false;
+ 	}
+@@ -4119,9 +4158,10 @@ wce_prepare(void)
+ 		printf("BERGAMOTA IPC: wce: DMA pool mapping failed\n");
+ 		return false;
+ 	}
+-	bzero((void *)wce.pool, WCE_POOL_LEN);
++	ms_zero_nc((volatile uint8_t *)wce.pool, WCE_POOL_LEN);
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	wce.pool_ok = true;
++	wl_log_flush("wce: pool ready");
+ 	return true;
+ }
+ 
+@@ -5834,8 +5874,11 @@ ms_ipc_setup(void)
+ 	int scn = wl_gate("bergamotascan");
+ 	ipc.scan = ipc.wmi && scn == 1;
+ 	memset(&wf, 0, sizeof(wf));
+-	if (ipc.wlfw && !wf_rails()) {
+-		ipc.wlfw = false;
++	if (ipc.wlfw) {
++		wl_log_flush("step8: wf_rails");
++		if (!wf_rails()) {
++			ipc.wlfw = false;
++		}
+ 	}
+ 	uint64_t rmtfs_pa = wl_rmtfs_pa();
+ 	{
+@@ -5849,19 +5892,28 @@ ms_ipc_setup(void)
+ 		}
+ 	}
+ 	ipc.rmtfs_perm = VMBIT(SCM_VMID_HLOS);
++	/* Match Linux qcom_rmtfs_mem_probe(): assign VMID permissions before mapping the rmtfs window. */
++	wl_log_flush("step8: rmtfs hyp-assign");
++	uint32_t src = SCM_VMID_HLOS, dst[2] = { SCM_VMID_HLOS, SCM_VMID_MSS_MSA }, perm[2] = { SCM_PERM_RW, SCM_PERM_RW };
++	if (!ms_assign_list("rmtfs", rmtfs_pa, RMTFS_MEM_SIZE, &src, 1, dst, perm, 2)) {
++		return false;
++	}
++	ipc.rmtfs_perm = VMBIT(SCM_VMID_HLOS) | VMBIT(SCM_VMID_MSS_MSA);
+ 	ipc.win_base = trunc_page_64(rmtfs_pa);
+ 	ipc.win_len = round_page_64(rmtfs_pa + RMTFS_MEM_SIZE) - ipc.win_base;
+ 	ipc.win = ml_io_map_unmappable(ipc.win_base, ipc.win_len, VM_WIMG_WCOMB);
+ 	if (!ipc.win) {
+ 		printf("BERGAMOTA IPC: rmtfs buffer mapping failed\n");
++		uint32_t rsrc[2] = { SCM_VMID_HLOS, SCM_VMID_MSS_MSA }, rdst = SCM_VMID_HLOS, rperm = SCM_PERM_RW;
++		if (ms_assign_list("rmtfs back", rmtfs_pa, RMTFS_MEM_SIZE, rsrc, 2, &rdst, &rperm, 1)) {
++			ipc.rmtfs_perm = VMBIT(SCM_VMID_HLOS);
++		}
+ 		return false;
+ 	}
+-	uint32_t src = SCM_VMID_HLOS, dst[2] = { SCM_VMID_HLOS, SCM_VMID_MSS_MSA }, perm[2] = { SCM_PERM_RW, SCM_PERM_RW };
+-	if (!ms_assign_list("rmtfs", RMTFS_MEM_PA, RMTFS_MEM_SIZE, &src, 1, dst, perm, 2)) {
+-		return false;
+-	}
+-	ipc.rmtfs_perm = VMBIT(SCM_VMID_HLOS) | VMBIT(SCM_VMID_MSS_MSA);
+-	return ge_setup();
++	wl_log_flush("step8: glink setup");
++	bool gok = ge_setup();
++	wl_log_flush(gok ? "step8: glink up -> ipc_run" : "step8: glink FAILED");
++	return gok;
+ }
+ 
+ /*
+@@ -7774,6 +7826,8 @@ ms_joyeuse_copy_segments(uint64_t *mem_size_out)
+ 		total += ph.p_memsz;
+ 	}
+ 	printf("BERGAMOTA MSS: joyeuse PAS segments loaded (%u KiB)\n", total >> 10);
++	wl_sleep(2);
++	bergamota_log_sync();
+ 	ok = true;
+ done:
+ 	kfree_data(chunk, chunk_size);
+@@ -9929,9 +9983,9 @@ struct wl_rail_spec { const char *res; unsigned mv; };
+ static const struct wl_rail_spec wl_bt_rails_be[] = {
+ 	{ "ldoa7", 1800 }, { "ldoa17", 1304 }, { "ldoa25", 3300 },
+ };
+-/* Joyeuse (miatoll.dts bt_wcn3990): vdd-io ldoa10, vdd-xtal ldoc1, vdd-core ldoc2, vdd-pa ldoc10 */
++/* Joyeuse (miatoll.dts bt_wcn3990): vdd-io ldoa10, vdd-xtal ldoc1, vdd-core ldoc2, vdd-pa ldoc10 (8 mV PMIC5 step) */
+ static const struct wl_rail_spec wl_bt_rails_joy[] = {
+-	{ "ldoa10", 1800 }, { "ldoc1", 1800 }, { "ldoc2", 1304 }, { "ldoc10", 3300 },
++	{ "ldoa10", 1800 }, { "ldoc1", 1800 }, { "ldoc2", 1304 }, { "ldoc10", 3304 },
+ };
+ 
+ static void
+@@ -9972,6 +10026,11 @@ wl_bt(bool bg)
+ 	}
+ 	wl_baud_plan();
+ 	for (n = 0; n < bt_nrails; n++) {
++		if (wl_is_joyeuse()) {
++			printf("BERGAMOTA WLAN: BT voting rail %s %u mV\n", bt_rails[n].res, bt_rails[n].mv);
++			wl_sleep(2);
++			bergamota_log_sync();
++		}
+ 		err = bergamota_rpmh_vreg_set(bt_rails[n].res, bt_rails[n].mv, true);
+ 		printf("BERGAMOTA WLAN: rail %s %u mV -> %d\n", bt_rails[n].res, bt_rails[n].mv, err);
+ 		if (err) {
+@@ -9979,6 +10038,9 @@ wl_bt(bool bg)
+ 		}
+ 		wl_sleep(2);
+ 	}
++	if (wl_is_joyeuse()) {
++		wl_log_flush("bt: rails on");
++	}
+ 	wl_sleep(10);
+ 	/* qca_regulator_init(): 2400 baud power-off pulse, then 115200 baud power-on pulse */
+ 	if (!wl_baud(2400)) {
+-- 
+2.43.0
+
