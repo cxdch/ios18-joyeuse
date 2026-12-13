@@ -23,7 +23,23 @@
 #define GCC_BASE		0x00100000UL
 #define GCC_USB30_PRIM_GDSCR	0x0f004
 #define CBCR_CLK_OFF		(1u << 31)
+#define CBCR_CLK_ENABLE		(1u << 0)
+#define CBCR_HW_CTL		(1u << 1)
+#define CBCR_IS_HWCG(v)		(((v) & (CBCR_CLK_ENABLE | CBCR_HW_CTL)) == (CBCR_CLK_ENABLE | CBCR_HW_CTL))
 
+#if defined(BOARD_BERYLLIUM)
+/* SDM845 GCC USB30_PRIM offsets (gcc-sdm845.c) */
+static const uint32_t usb_cbcr[] = {
+	0x0f00c,	/* [0] master */
+	0x0f010,	/* sleep */
+	0x0f014,	/* utmi */
+	0x0502c,	/* [3] cfg-noc-axi */
+	0x8201c,	/* aggre-axi */
+	0x6a004,	/* [5] ahb2phy */
+	0x8c008,	/* clkref */
+};
+#else
+/* SM7125 / SM7150 GCC USB30_PRIM offsets (gcc-sc7180.c / gcc-sdmmagpie.c) */
 static const uint32_t usb_cbcr[] = {
 	0x0f010,	/* [0] master */
 	0x0f014,	/* sleep */
@@ -33,6 +49,7 @@ static const uint32_t usb_cbcr[] = {
 	0x6a004,	/* [5] ahb2phy */
 	0x8c010,	/* clkref */
 };
+#endif
 #define N_CBCR		(sizeof usb_cbcr / sizeof usb_cbcr[0])
 
 #define DWC3_BASE	0x0a600000UL
@@ -45,7 +62,11 @@ static const uint32_t usb_cbcr[] = {
 #define QUSB2_PLL_STATUS 0x1a0
 #define QUSB2_PWR_DOWN	0x01u
 #define QUSB2_CLAMP_N_EN 0x02u
+#if defined(BOARD_JOYEUSE)
+#define QUSB2_PLL_LOCKED 0x01u	/* QUSB2 v2 PLL_COMMON_STATUS_ONE (0x1a0): CORE_READY_STATUS = BIT(0) */
+#else
 #define QUSB2_PLL_LOCKED 0x20u
+#endif
 /* Qualcomm wrapper ("QSCRATCH") */
 #define QSCRATCH_BASE		0x0a6f8800UL
 #define QS_GENERAL_CFG		0x08
@@ -93,6 +114,7 @@ static const uint32_t usb_cbcr[] = {
 
 #define TRB_HWO		(1u << 0)
 #define TRB_LST		(1u << 1)
+#define TRB_CHN		(1u << 2)
 #define TRB_ISP_IMI	(1u << 10)
 #define TRB_IOC		(1u << 11)
 #define TRBCTL_NORMAL	(1u << 4)
@@ -110,7 +132,7 @@ static const uint32_t usb_cbcr[] = {
 #define UD_EVT		0x0000	/* event buffer */
 #define UD_EVT_SIZE	0x1000
 #define UD_TRB_OUT	0x1000	/* ep0 OUT */
-#define UD_TRB_IN	0x1010	/* ep0 IN */
+#define UD_TRB_IN	0x1080	/* ep0 IN (2x16 B for data + ZLP chain) */
 #define UD_TRB_RX	0x1020	/* ep1 OUT */
 #define UD_TRB_TX	0x1030	/* ep1 IN */
 #define UD_SETUP	0x1040
@@ -134,6 +156,7 @@ static struct {
 	enum usb_state state;
 	enum { EP0_SETUP, EP0_DATA, EP0_WAIT_STATUS2, EP0_WAIT_STATUS3, EP0_STATUS } ep0;
 	int data_in;
+	int setup_pending;	/* host aborted data stage with a new SETUP */
 	uint8_t active[N_EP];
 	uint8_t res[N_EP];
 	uint32_t link_gen;	/* bumped on every bus reset / disconnect */
@@ -266,6 +289,10 @@ static void smmu_wr64(uint32_t off, uint64_t v)
 /* Returns 0 or a negative reason (-1 no bank, -2 SMR trouble, -3 refused). */
 static int smmu_map(void)
 {
+	sm.cb = -1;
+	sm.smr = -1;
+	sm.matched = 0;
+	sm.cbx = 0;
 	uint32_t id0 = smmu_rd(0x20), id1 = smmu_rd(0x24);
 	unsigned pgshift = (id1 >> 31) ? 16 : 12;
 	unsigned ncb = id1 & 0xff, ns2cb = (id1 >> 16) & 0xff;
@@ -313,8 +340,11 @@ static int smmu_map(void)
 	for (int t = 0; t < 100000 && (smmu_rd(cb + 0x7f4) & 1); t++)
 		udelay(1);
 	smmu_wr(cb + 0x0, 1u << 6 | 1u << 5 | 1u << 2 | 1u << 1 | 1);	/* CFIE CFRE AFE TRE M */
-	if (!(smmu_rd(cb + 0x0) & 1))
+	if (!(smmu_rd(cb + 0x0) & 1)) {
+		smmu_wr(cb + 0x0, 0);
+		sm.cb = -1;
 		return -3;
+	}
 	sm.cbx = SMMU_BASE + cb;
 
 	/* An SMR may already match the stream (ABL used the controller for fastboot). */
@@ -417,16 +447,41 @@ static int ud_start_trb(unsigned ep, uint32_t trb_off, uint64_t buf, uint32_t le
 	return rc;
 }
 
+/* Control IN data stage + ZLP terminator (2 chained TRBs, Linux dwc3/ep0.c). */
+static int ud_start_ep0_in_zlp(uintptr_t buf, uint32_t len)
+{
+	uintptr_t trb = ud.dma + UD_TRB_IN;
+	volatile uint32_t *t = (volatile uint32_t *)trb;
+
+	t[0] = (uint32_t)buf;
+	t[1] = (uint32_t)(buf >> 32);
+	t[2] = len;
+	t[3] = TRBCTL_DATA | TRB_HWO | TRB_ISP_IMI | TRB_CHN;
+	t[4] = (uint32_t)buf;
+	t[5] = (uint32_t)(buf >> 32);
+	t[6] = 0;
+	t[7] = TRBCTL_DATA | TRB_HWO | TRB_ISP_IMI | TRB_LST | TRB_IOC;
+	__asm__ volatile("dsb sy" ::: "memory");
+	int rc = ud_epcmd(1, DEPCMD_STARTTRANSFER, (uint32_t)(trb >> 32), (uint32_t)trb, 0);
+	if (rc == 0) {
+		ud.res[1] = (uint8_t)((rd(DEPCMD(1)) >> 16) & 0x7f);
+		ud.active[1] = 1;
+	}
+	return rc;
+}
+
 static void ud_end_transfer(unsigned ep)
 {
 	if (ud.active[ep]) {
 		ud_epcmd(ep, DEPCMD_ENDTRANSFER | DEPCMD_FORCERM | ((uint32_t)ud.res[ep] << 16), 0, 0, 0);
 		ud.active[ep] = 0;
+		udelay(200);
 	}
 }
 
 static void ud_start_setup(void)
 {
+	ud.setup_pending = 0;
 	ud.ep0 = EP0_SETUP;
 	ud_start_trb(0, UD_TRB_OUT, ud.dma + UD_SETUP, 8, TRBCTL_SETUP);
 }
@@ -571,9 +626,13 @@ static void ud_setup(void)
 	}
 	ud.ep0 = EP0_DATA;
 	if (ud.data_in) {
+		int zlp = (n > 0 && n < length && (n % 64u) == 0);
 		if (n > length)
 			n = length;
-		ud_start_trb(1, UD_TRB_IN, ud.dma + UD_DATA, n, TRBCTL_DATA);
+		if (zlp)
+			ud_start_ep0_in_zlp(ud.dma + UD_DATA, n);
+		else
+			ud_start_trb(1, UD_TRB_IN, ud.dma + UD_DATA, n, TRBCTL_DATA);
 	} else {
 		ud_start_trb(0, UD_TRB_OUT, ud.dma + UD_DATA, 64, TRBCTL_DATA);	/* OUT data stages are not used */
 	}
@@ -591,9 +650,12 @@ static void ud_bus_reset(void)
 	}
 	if (ud.active[1])
 		ud_end_transfer(1);
+	ud.setup_pending = 0;
 	if (ud.ep0 != EP0_SETUP || !ud.active[0]) {
 		ud_end_transfer(0);
-		ud_start_setup();
+		/* SNPS databook 8.1.2 / Linux dwc3_ep0_reset_state(): SETSTALL on ep0 forces the
+		 * hardware EP0 FSM out of an interrupted Data/Status stage back to SETUP. */
+		ud_stall();
 	}
 	ud.rx_armed = ud.rx_done = ud.tx_done = 0;
 	ud.state = USB_ST_RESET;
@@ -651,9 +713,16 @@ static void ud_event(uint32_t ev)
 		case EP0_SETUP:
 			ud_setup();
 			break;
-		case EP0_DATA:
+		case EP0_DATA: {
+			uint32_t trb = ep ? UD_TRB_IN : UD_TRB_OUT;
+			volatile uint32_t *t = (volatile uint32_t *)(ud.dma + trb);
+			uint32_t sts0 = (t[2] >> 28) & 0xf;
+			uint32_t sts1 = (ep && (t[3] & TRB_CHN)) ? ((t[6] >> 28) & 0xf) : 0;
+			if (sts0 == 2 || sts1 == 2)
+				ud.setup_pending = 1;	/* DWC3_TRBSTS_SETUP_PENDING */
 			ud.ep0 = EP0_WAIT_STATUS3;
 			break;
+		}
 		case EP0_STATUS:
 			ud_start_setup();
 			break;
@@ -662,7 +731,18 @@ static void ud_event(uint32_t ev)
 		}
 		return;
 	}
+	if (type == 3 && (status & 3) == 1) {	/* XferNotReady, control data phase */
+		if (ud.ep0 == EP0_DATA && ep != (ud.data_in ? 1u : 0u)) {
+			ud_end_transfer(ud.data_in ? 1u : 0u);
+			ud_stall();
+		}
+		return;
+	}
 	if (type == 3 && status == 2 && (ud.ep0 == EP0_WAIT_STATUS2 || ud.ep0 == EP0_WAIT_STATUS3)) {
+		if (ud.setup_pending) {
+			ud_stall();
+			return;
+		}
 		uint32_t ctl = ud.ep0 == EP0_WAIT_STATUS3 ? TRBCTL_STATUS3 : TRBCTL_STATUS2;
 		ud.ep0 = EP0_STATUS;
 		ud_start_trb(ep, ep ? UD_TRB_IN : UD_TRB_OUT, ud.dma + UD_DATA, 0, ctl);
@@ -701,15 +781,22 @@ const char *usb_dwc3_errstr(int err)
 	case USB_E_RESET: return "DCTL soft reset stuck";
 	case USB_E_EP0: return "ep0 command failed";
 	case USB_E_RUN: return "controller will not run";
+	case USB_E_SMMU: return "apps_smmu map failed";
 	default: return "?";
 	}
+}
+
+static int cbcr_active(uint32_t off)
+{
+	uint32_t v = rd_at(GCC_BASE + off);
+	return !(v & CBCR_CLK_OFF) || CBCR_IS_HWCG(v);
 }
 
 static int clocks_ok(void)
 {
 	uint32_t gdscr = rd_at(GCC_BASE + GCC_USB30_PRIM_GDSCR);
-	return (gdscr & (1u << 31)) && !(rd_at(GCC_BASE + usb_cbcr[0]) & CBCR_CLK_OFF) &&
-	       !(rd_at(GCC_BASE + usb_cbcr[3]) & CBCR_CLK_OFF);
+	return (gdscr & (1u << 31)) && cbcr_active(usb_cbcr[0]) && cbcr_active(usb_cbcr[3]) &&
+	       cbcr_active(usb_cbcr[5]);
 }
 
 /* The DWC3 block hangs the bus when unpowered: never touch it unless GCC says it is on. */
@@ -724,10 +811,14 @@ static int ensure_clocks(void)
 		udelay(10);
 	for (unsigned i = 0; i < N_CBCR; i++) {
 		uint32_t v = rd_at(GCC_BASE + usb_cbcr[i]);
-		if (v & CBCR_CLK_OFF) {
-			wr_at(GCC_BASE + usb_cbcr[i], v | 1u);
-			for (int t = 0; t < 1000 && (rd_at(GCC_BASE + usb_cbcr[i]) & CBCR_CLK_OFF); t++)
+		if ((v & CBCR_CLK_OFF) && !CBCR_IS_HWCG(v)) {
+			wr_at(GCC_BASE + usb_cbcr[i], v | CBCR_CLK_ENABLE);
+			for (int t = 0; t < 1000; t++) {
+				uint32_t nv = rd_at(GCC_BASE + usb_cbcr[i]);
+				if (!(nv & CBCR_CLK_OFF) || CBCR_IS_HWCG(nv))
+					break;
 				udelay(10);
+			}
 		}
 	}
 	return clocks_ok() ? 0 : USB_E_CLOCKS;
@@ -750,6 +841,7 @@ int usb_dwc3_init(int use_smmu)
 	ud.evt_pos = 0;
 	ud.link_gen = 0;
 	ud.cmd_gen_seen = 0;
+	ud.setup_pending = 0;
 	for (int i = 0; i < N_EP; i++)
 		ud.active[i] = 0;
 	ud.rx_armed = ud.rx_done = ud.tx_done = 0;
@@ -808,6 +900,8 @@ int usb_dwc3_init(int use_smmu)
 	/* 5. apps_smmu: the first DMA of an unmapped stream resets the SoC */
 	if (use_smmu) {
 		usb_info.smmu_rc = smmu_map();
+		if (usb_info.smmu_rc < 0)
+			return USB_E_SMMU;
 	} else {
 		usb_info.smmu_rc = 1;
 	}

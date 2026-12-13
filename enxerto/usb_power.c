@@ -47,6 +47,11 @@
 #endif
 #define DWC3_GSNPSID	0x0a60c120UL
 
+#define CBCR_CLK_OFF	(1u << 31)
+#define CBCR_CLK_ENABLE	(1u << 0)
+#define CBCR_HW_CTL	(1u << 1)
+#define CBCR_IS_HWCG(v)	(((v) & (CBCR_CLK_ENABLE | CBCR_HW_CTL)) == (CBCR_CLK_ENABLE | CBCR_HW_CTL))
+
 static inline uint32_t rd(uintptr_t a)
 {
 	uint32_t v = *(volatile uint32_t *)a;
@@ -74,14 +79,15 @@ static void udelay(unsigned us)
 static int clk_on(uint32_t off)
 {
 	uint32_t v = rd(GCC + off);
-	if (v & 1u) {
-		if (!(v & (1u << 31)))
+	if (v & CBCR_CLK_ENABLE) {
+		if (!(v & CBCR_CLK_OFF) || CBCR_IS_HWCG(v))
 			return 1;
 	} else {
-		wr(GCC + off, v | 1u);
+		wr(GCC + off, v | CBCR_CLK_ENABLE);
 	}
 	for (int i = 0; i < 2000; i++) {
-		if (!(rd(GCC + off) & (1u << 31)))
+		v = rd(GCC + off);
+		if (!(v & CBCR_CLK_OFF) || CBCR_IS_HWCG(v))
 			return 1;
 		udelay(5);
 	}
@@ -109,10 +115,16 @@ static void bcr_pulse(uint32_t off)
 	udelay(10);
 }
 
+static int clk_alive(uint32_t off)
+{
+	uint32_t v = rd(GCC + off);
+	return !(v & CBCR_CLK_OFF) || CBCR_IS_HWCG(v);
+}
+
 static int alive(void)
 {
-	return (rd(GCC + USB30_GDSCR) & (1u << 31)) && !(rd(GCC + MASTER_CBCR) & (1u << 31)) &&
-	       !(rd(GCC + CFG_NOC_CBCR) & (1u << 31));
+	return (rd(GCC + USB30_GDSCR) & (1u << 31)) && clk_alive(MASTER_CBCR) &&
+	       clk_alive(CFG_NOC_CBCR);
 }
 
 #if defined(BOARD_JOYEUSE)

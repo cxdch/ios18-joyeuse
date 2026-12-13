@@ -44,6 +44,12 @@ if [ -z "$MODE" ]; then
 fi
 
 if [ "$MODE" = "fastboot" ]; then
+	bl_ver=$($FB getvar version-bootloader 2>&1 || true)
+	if ! printf '%s\n' "$bl_ver" | grep -qi 'bergamota'; then
+		echo "Error: fastboot device is not Enxerto (version-bootloader: ${bl_ver:-unknown})." >&2
+		echo "Hint: RAM-boot enxerto/out/bergamota-fastboot.img first, then re-run with -s bergamota0001." >&2
+		exit 1
+	fi
 	$FB oem sweetlog
 	$FB get_staged "$out.bin"
 	echo "Pulled 1025 blocks via Enxerto fastboot ($(wc -c < "$out.bin" | tr -d ' ') bytes)" >&2

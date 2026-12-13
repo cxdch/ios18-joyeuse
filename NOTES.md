@@ -163,3 +163,27 @@ Research outputs (ignored by git, under `research/`, and `xnu/out-*/`):
 
 ### Untested on Device (Pending Manual Fastboot Flashing)
 - All kernel/userspace bring-up paths are compile- and host-verified only; on-device hardware behavior must be verified manually via `fastboot boot` starting with `enxerto-boot-joyeuse-safe.img`.
+
+## Milestone Update (2026-12-13 — Enxerto Bring-Up Fixes & Live SWEETLOG Capture)
+
+### Kernel Series (`xnu/patches-11215/1223..1226`)
+- Commits `de4e2c8` (`1223`), `1268c28` (`1224`), `37bf557` (`1225`), `35a4f33` (`1226`): SM7125 DPU 6.2/QSEED3 FB, Adreno 618 QFPROM speed-bin & DCVS/recovery, PM6150 PON pull-ups & SPMI `DROPPED` retry, DWC3 EP0 ZLP/`SETSTALL`/QUSB2 `0x01`, WCN3990/WCN3991 BT (`GENI v2.7` 1x8 RX, HWCG `s_ahb`) + Wi-Fi/MPSS/UFS fixes.
+- Heartwood CI run `47600988182` on `35a4f33` succeeded (`xnu-kernel` verified).
+
+### Enxerto & Tooling Fixes (Host-Verified; `enxerto/out/bergamota-fastboot.img` Rebuilt)
+- `enxerto/charge_mode.{h,c}`: `charge_wanted()` prioritizes `bergamota.charge=` > `bergamota.fastboot=1` > non-destructive `IMEM_RESTART_REASON == RR_BERGAMOTA` (`0x42455247U`) so ABL's `androidboot.mode=charger` no longer hijacks `bergamota-fastboot.img` or `bergamotareboot bergamota`; `charge_run()` enables PM6150 PON pull-ups (`0x0870`) and suppresses boot-held/latched `RESIN_N`/`KPDPWR_N` until clean release (`charge_keys_step()`).
+- `enxerto/pmic.{h,c}`: fixed `read_allowed()` on `BOARD_JOYEUSE` (`SID_PM8998 == SID_PMI8998 == 0` previously shadowed `0x08`), allowing `0x08, 0x10..0x13, 0x16, 0x48, 0xb6` on sid `0` and `0xd8, 0xd9` on `SID_WLED` (`5`); added `SP_STATUS_DROPPED` retry, QG `0x8000` invalid voltage/current rejection + `QG_SUBTYPE` check, `0x0870` pull-ups, and `PON_SOFT_RB_SPARE` (`0x088f[7:1]`) reboot mode (`pmic_pon_reboot_mode()`).
+- `enxerto/usb_dwc3.{h,c}`, `enxerto/usb_power.c`: `QUSB2_PLL_LOCKED` = `0x01u` (`BOARD_JOYEUSE`), guarded SDM845 vs SM7125/SM7150 `usb_cbcr[]`, added `CBCR_IS_HWCG` handling, aborted `usb_dwc3_init()` cleanly with `USB_E_SMMU` on `smmu_rc < 0`, and ported XNU `1224` DWC3 EP0 fixes (`ud_stall()` in `ud_bus_reset()`, `UD_TRB_IN 0x1080` + ZLP, `setup_pending`, `XferNotReady(data)` recovery).
+- `enxerto/bergamota.c`: `hw_reset()` on `BOARD_JOYEUSE` now writes `PON_SOFT_RB_SPARE` (`0x088f[7:1]`) + `IMEM_RESTART_REASON`, then `PSHOLD = 0` + 2 s `PSCI_SYSTEM_RESET` fallback (matching XNU `0137`/`1200`) so `fastboot reboot-bootloader` lands in ABL instead of booting `boot`.
+- `enxerto/build.sh` & `enxerto/host_test.c`: added unit tests covering `charge_wanted()`, `charge_keys_step()`, and mock SPMI `pmic.c` paths (`host_test: 71 checks, 0 failures`; `fastboot_test: 519 checks, 0 failures`; `0` `ABS64` relocs).
+- `tools/bergamotanet/bergamotagrowroot.c`: queries `/dev/ufsroot0` (`/dev/rufsroot0` fallback) via `DKIOCGETBLOCKSIZE`/`DKIOCGETBLOCKCOUNT` with fallback to `54791 MiB` (`RESERVE_MIB` `64 MiB` kept for `SWEETLOG`/self-test).
+- `tools/bergamota-log-pull.sh`: verifies `version-bootloader` contains `bergamota` before running `oem sweetlog`.
+
+### Live On-Device Observations (`logs/sweetlog.bin` / `logs/sweetlog.txt`)
+- Prior to the `0x088f` `reboot-bootloader` fix, RAM-booted `enxerto/out/bergamota-fastboot.img` enumerated `bergamota0001` (`18d1:4ee0`, `version-bootloader: bergamota-2`, `usb-speed: high`) in 7 s and extracted `logs/sweetlog.bin` (`4,198,400` B -> `logs/sweetlog.txt` `4,194,304` B, wrapped tail `up_s=1766..6152`, flush `#730`).
+- **Healthy in `SWEETLOG`**: WLAN + MPSS (`echo 100/100 ok`, `rmtfs 3 reads / 4 writes`), UFS (`err 0` across 30k reads / 46k writes), PM6150 SMB5 charger (`wdog_ok=1`), OSM cpufreq scaling, PON keys (`key=0 down=1`), Adreno 618 (`on level 1`, 0 hangs/recoveries).
+- **Failing on `iOSRoot` (userspace)**: `BERGAMOTA HFSINC` (`hfs_cnode.c:946`) fired 8,191x (`hfs_mark_inconsistent` returning `EINVAL`), `SpringBoard` crashed 4x with `NSCocoaErrorDomain Code=640 ... is out of space` on `/var/mobile/Library/Caches/MappedImageCache/Session` (stalling FB at `swaps=3`), and `appprotectiond` (12x `sig 11`) + `xpcproxy` (8,201x) churned on the full/corrupted 20 GiB unjournaled HFS+ image (`BERGAMOTA_QUIET=1` was also absent from that root build).
+
+### Next
+1. Verify `fastboot -s bergamota0001 reboot-bootloader` returns directly to ABL fastboot (`18d1:d00d`) with the rebuilt `enxerto/out/bergamota-fastboot.img` (warn user before fastboot commands).
+2. Rebuild/flash a clean larger `iOSRoot` image with `BERGAMOTA_QUIET=1` (ask user before any destructive `userdata` flash), or grow a clean uncorrupted root with `bergamotagrowroot`.

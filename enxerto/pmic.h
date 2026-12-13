@@ -35,6 +35,10 @@ struct pmic_batt {
 
 /* Look at the arbiter. 0 = ready, <0 = unsupported/unmapped (everything else then fails). */
 int pmic_init(void);
+/* Ensure PM6150 PON pull-ups (KPDPWR_N/RESIN_N) are enabled before polling keys on joyeuse. */
+void pmic_pon_pullups(void);
+/* Set PM6150 PON_SOFT_RB_SPARE (0x088f[7:1]) reboot reason (2=bootloader, 0=normal) on joyeuse. */
+int pmic_pon_reboot_mode(unsigned magic);
 /* Poll the battery/charger. valid=0 when the FG could not be read; usb_present may still be set. */
 void pmic_read_batt(struct pmic_batt *b);
 

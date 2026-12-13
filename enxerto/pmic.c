@@ -14,6 +14,9 @@
 #define SP_CHNL	0x0c600000UL	/* read/write channels, 0x10000 per APID: CMD +0, STATUS +8, WDATA +0x10 */
 #define SP_NO_APID	0xffffU
 #define SP_CACHE	12
+#define SP_STATUS_DONE	0x01u
+#define SP_STATUS_DROPPED 0x08u
+#define SP_DROPPED_TRIES 4u
 
 #if defined(BOARD_JOYEUSE)
 #define SID_PM8998	0	/* PM6150 PON, SMB5 charger, QGauge */
@@ -34,6 +37,10 @@
 /* PM6150 PON (SID 0, base 0x800) */
 #define PON_REASON1	0x0808
 #define PON_RT		0x0810
+#define PON_PULL_CTL	0x0870
+#define PON_SOFT_RB_SPARE 0x088f
+#define PON_REASON_SHIFT 1u
+#define PON_REASON_MASK	(0xffu & ~((1u << PON_REASON_SHIFT) - 1u))	/* bits [7:1] */
 
 /* PM6150L WLED5 (SID 5): control 0xd800, sink 0xd900 */
 #define WLED_MOD_EN	0xd846
@@ -70,6 +77,23 @@ static uint8_t sp_poisoned[512];	/* a timed-out command may still complete: neve
 static struct { uint16_t ppid, apid; } sp_cache[SP_CACHE];
 static unsigned sp_ncache;
 
+#if defined(HOST_TEST)
+uint32_t host_spmi_rd(uintptr_t a);
+void host_spmi_wr(uintptr_t a, uint32_t v);
+
+static inline uint32_t rd(uintptr_t a) { return host_spmi_rd(a); }
+static inline void wr(uintptr_t a, uint32_t v) { host_spmi_wr(a, v); }
+static void udelay(unsigned us) { (void)us; }
+
+void host_pmic_reset(void)
+{
+	sp_ready = 0;
+	sp_count = 0;
+	sp_ncache = 0;
+	for (unsigned i = 0; i < sizeof sp_poisoned; i++)
+		sp_poisoned[i] = 0;
+}
+#else
 static inline uint32_t rd(uintptr_t a)
 {
 	uint32_t v = *(volatile uint32_t *)a;
@@ -94,6 +118,7 @@ static void udelay(unsigned us)
 		__asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(t));
 	while (t < end);
 }
+#endif
 
 /* The v5 arbiter can map one PPID more than once: prefer the apps-owned (EE 0) entry. */
 static uint16_t find_apid(unsigned ppid)
@@ -137,6 +162,14 @@ static int read_allowed(unsigned sid, unsigned addr)
 {
 	unsigned p = addr >> 8;
 
+#if defined(BOARD_JOYEUSE)
+	if (sid == SID_PM8998)
+		return p == 0x08 || p == 0x10 || p == 0x11 || p == 0x12 ||
+		       p == 0x13 || p == 0x16 || p == 0x48 || p == 0xb6;
+	if (sid == SID_WLED)
+		return p == 0xd8 || p == 0xd9;
+	return 0;
+#else
 	if (sid == SID_PMI8998)
 		return p == 0x10 || p == 0x13 || p == 0x16 || p == 0x40 || p == 0x41;
 	if (sid == SID_PM8998)
@@ -144,6 +177,7 @@ static int read_allowed(unsigned sid, unsigned addr)
 	if (sid == SID_WLED)
 		return p == 0xd8 || p == 0xd9;
 	return 0;
+#endif
 }
 
 static int spmi_read(unsigned sid, unsigned addr, uint8_t *out)
@@ -154,18 +188,33 @@ static int spmi_read(unsigned sid, unsigned addr, uint8_t *out)
 	if (apid == SP_NO_APID || sp_poisoned[apid])
 		return -1;
 	uintptr_t off = 0x80UL * apid;
-	wr(SP_OBS + off, (1u << 27) | ((addr & 0xff) << 4));	/* EXT_READL, 1 byte */
-	for (unsigned i = 0; i < 2000; i++) {
-		uint32_t st = rd(SP_OBS + off + 0x08);
-		if (st & 1u) {
-			if (st & 0x0e)
-				return -1;
+	uint32_t cmd = (1u << 27) | ((addr & 0xff) << 4);	/* EXT_READL, 1 byte */
+	for (unsigned attempt = 0; attempt < SP_DROPPED_TRIES; attempt++) {
+		int done = 0;
+		uint32_t st = 0;
+		wr(SP_OBS + off, cmd);
+		for (unsigned i = 0; i < 2000; i++) {
+			st = rd(SP_OBS + off + 0x08);
+			if (st & SP_STATUS_DONE) {
+				done = 1;
+				break;
+			}
+			udelay(1);
+		}
+		if (!done) {
+			sp_poisoned[apid] = 1;
+			return -1;
+		}
+		if ((st & 0x0eu) == 0) {
 			*out = (uint8_t)rd(SP_OBS + off + 0x18);
 			return 0;
 		}
-		udelay(1);
+		if ((st & 0x0eu) == SP_STATUS_DROPPED && attempt + 1 < SP_DROPPED_TRIES) {
+			udelay(50);
+			continue;
+		}
+		return -1;
 	}
-	sp_poisoned[apid] = 1;
 	return -1;
 }
 
@@ -216,7 +265,8 @@ void pmic_read_batt(struct pmic_batt *b)
 #if defined(BOARD_JOYEUSE)
 	(void)msoc2;
 	uint8_t qg_st = 0, qg_sub = 0, sdam_v = 0, sdam_soc = 0;
-	if (spmi_read(SID_PMI8998, QG_STATUS1, &qg_st) || !(qg_st & 1u) || read_word(SID_PMI8998, QG_LAST_V, &rv))
+	if (spmi_read(SID_PMI8998, QG_STATUS1, &qg_st) || !(qg_st & 1u) ||
+	    read_word(SID_PMI8998, QG_LAST_V, &rv) || rv == 0x8000u)
 		return;
 	unsigned mv = (unsigned)(((uint64_t)rv * 194637u) / 1000000u);
 	if (mv < 2800 || mv > 4600)
@@ -231,8 +281,8 @@ void pmic_read_batt(struct pmic_batt *b)
 	}
 	b->msoc_raw = msoc;
 	b->soc = b->chg == PMIC_CHG_FULL ? 100 : msoc;
-	if (!read_word(SID_PMI8998, QG_LAST_I, &rc)) {
-		(void)spmi_read(SID_PMI8998, QG_SUBTYPE, &qg_sub);
+	if (!spmi_read(SID_PMI8998, QG_SUBTYPE, &qg_sub) && (qg_sub == 0x03 || qg_sub == 0x04) &&
+	    !read_word(SID_PMI8998, QG_LAST_I, &rc) && rc != 0x8000u) {
 		int raw = (rc & 0x8000) ? (int)rc - 65536 : (int)rc;
 		int64_t step = (qg_sub == 0x03) ? 152588LL : 305176LL;
 		b->ma = (int)(-(raw * step) / 1000000LL);
@@ -285,9 +335,9 @@ int pmic_pon_reason(void)
 static int write_allowed(unsigned sid, unsigned addr, unsigned len)
 {
 #if defined(BOARD_JOYEUSE)
-	if (sid == SID_PMI8998) {
-		/* SMB5 charger: only watchdog pet (MISC 0x1643) is writable on joyeuse. */
-		return len == 1 && addr == 0x1643;
+	if (sid == SID_PM8998) {
+		/* SMB5 watchdog pet (MISC 0x1643), PM6150 PON pull-ups (0x0870), and PON_SOFT_RB_SPARE (0x088f). */
+		return len == 1 && (addr == 0x1643 || addr == PON_PULL_CTL || addr == PON_SOFT_RB_SPARE);
 	}
 	if (sid != SID_WLED)
 		return 0;
@@ -344,16 +394,64 @@ static int spmi_write_sid(unsigned sid, unsigned addr, uint32_t data, unsigned l
 	if (apid == SP_NO_APID || sp_poisoned[apid] || (rd(SP_CFG + 0x700 + 4 * apid) & 7) != 0)
 		return -1;
 	uintptr_t ch = SP_CHNL + 0x10000UL * apid;
-	wr(ch + 0x10, data);
-	wr(ch + 0x00, ((addr & 0xff) << 4) | ((len - 1) & 7));	/* opcode 0 = EXT_WRITEL */
-	for (unsigned i = 0; i < 2000; i++) {
-		uint32_t st = rd(ch + 0x08);
-		if (st & 1u)
-			return (st & 0x0e) ? -1 : 0;
-		udelay(1);
+	uint32_t cmd = ((addr & 0xff) << 4) | ((len - 1) & 7);	/* opcode 0 = EXT_WRITEL */
+	for (unsigned attempt = 0; attempt < SP_DROPPED_TRIES; attempt++) {
+		int done = 0;
+		uint32_t st = 0;
+		wr(ch + 0x10, data);
+		wr(ch + 0x00, cmd);
+		for (unsigned i = 0; i < 2000; i++) {
+			st = rd(ch + 0x08);
+			if (st & SP_STATUS_DONE) {
+				done = 1;
+				break;
+			}
+			udelay(1);
+		}
+		if (!done) {
+			sp_poisoned[apid] = 1;
+			return -1;
+		}
+		if ((st & 0x0eu) == 0)
+			return 0;
+		if ((st & 0x0eu) == SP_STATUS_DROPPED && attempt + 1 < SP_DROPPED_TRIES) {
+			udelay(50);
+			continue;
+		}
+		return -1;
 	}
-	sp_poisoned[apid] = 1;
 	return -1;
+}
+
+void pmic_pon_pullups(void)
+{
+#if defined(BOARD_JOYEUSE)
+	uint8_t ctl = 0;
+
+	if (spmi_read(SID_PM8998, PON_PULL_CTL, &ctl) == 0 && (ctl & 0x03u) != 0x03u) {
+		if (spmi_write_sid(SID_PM8998, PON_PULL_CTL, ctl | 0x03u, 1) == 0)
+			udelay(20000);
+	}
+#endif
+}
+
+int pmic_pon_reboot_mode(unsigned magic)
+{
+#if defined(BOARD_JOYEUSE)
+	uint8_t old = 0, upd;
+
+	if (!sp_ready && pmic_init() < 0)
+		return -1;
+	if (spmi_read(SID_PM8998, PON_SOFT_RB_SPARE, &old) != 0)
+		return -1;
+	upd = (uint8_t)((old & ~PON_REASON_MASK) | ((magic << PON_REASON_SHIFT) & PON_REASON_MASK));
+	if (upd == old)
+		return 0;
+	return spmi_write_sid(SID_PM8998, PON_SOFT_RB_SPARE, upd, 1);
+#else
+	(void)magic;
+	return 0;
+#endif
 }
 
 static int spmi_write(unsigned addr, uint32_t data, unsigned len)
@@ -371,7 +469,7 @@ int pmic_chg_write(unsigned addr, uint8_t v)
 {
 	uint8_t got;
 
-	if (spmi_write_sid(SID_PMI8998, addr, v, 1))
+	if ((addr >> 8) == 0x08 || spmi_write_sid(SID_PMI8998, addr, v, 1))
 		return -1;
 	return !spmi_read(SID_PMI8998, addr, &got) && got == v ? 0 : -1;
 }

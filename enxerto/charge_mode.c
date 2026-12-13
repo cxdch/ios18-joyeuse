@@ -6,6 +6,7 @@
  * No static tables of pointers anywhere (build.sh rejects ABS64 relocations).
  */
 #include <stdint.h>
+#include "board.h"
 #include "bergamota.h"
 #include "charge.h"
 #include "charge_mode.h"
@@ -21,21 +22,17 @@
 #define IDLE_MS		20000
 #define HOLD_MS		2000
 #define BLACK		0xff000000U
+#define RR_BERGAMOTA	0x42455247U	/* 'BERG': matches bergamota.c */
 
-static uint64_t ms_now(void)
+#if defined(HOST_TEST)
+uint32_t host_imem_rr;
+static uint32_t read_restart_reason(void) { return host_imem_rr; }
+#else
+static uint32_t read_restart_reason(void)
 {
-	uint64_t t, f;
-	__asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(t) : : "memory");
-	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
-	return t / (f / 1000);
+	return *(volatile uint32_t *)IMEM_RESTART_REASON;
 }
-
-static void delay_ms(unsigned ms)
-{
-	uint64_t end = ms_now() + ms;
-	while (ms_now() < end)
-		;
-}
+#endif
 
 static int starts(const char *s, const char *p)
 {
@@ -54,20 +51,81 @@ static void set_how(const char *s)
 	how[i] = 0;
 }
 
+#if defined(HOST_TEST)
+const char *charge_mode_how(void) { return how; }
+void charge_mode_reset(void) { how[0] = 0; }
+#endif
+
 int charge_wanted(uintptr_t dtb)
 {
 	const char *v = fdt_cmdline_opt(dtb, "bergamota.charge=");
 
 	if (v) {
 		set_how("bergamota.charge");
-		return *v == '1';
+		return *v == '1' && (v[1] == ' ' || v[1] == 0);
 	}
+	v = fdt_cmdline_opt(dtb, "bergamota.fastboot=");
+	if (v && *v == '1' && (v[1] == ' ' || v[1] == 0))
+		return 0;
+	/* Non-destructive check: bergamota_wanted() clears RR_BERGAMOTA when fastboot runs. */
+	if (read_restart_reason() == RR_BERGAMOTA)
+		return 0;
 	v = fdt_cmdline_opt(dtb, "androidboot.mode=");
 	if (v && starts(v, "charger") && (v[7] == ' ' || v[7] == 0)) {
 		set_how("mode=charger");
 		return 1;
 	}
 	return 0;
+}
+
+/*
+ * Two-sample key debounce plus boot-held suppression: if RESIN_N or KPDPWR_N is already
+ * asserted/latched on entry, suppress synthetic press/release edges until cleanly released.
+ */
+unsigned charge_keys_step(struct charge_keys *k, unsigned raw)
+{
+	unsigned ev = 0;
+
+	k->stable = raw == k->raw_prev ? k->stable + 1 : 0;
+	k->raw_prev = raw;
+	if (k->stable < 1)
+		return 0;
+	if (!k->seeded) {
+		k->seeded = 1;
+		k->boot_held = raw & (PMIC_KEY_POWER | PMIC_KEY_VOLDN);
+	}
+	k->boot_held &= raw;
+	unsigned active = raw & ~k->boot_held;
+	unsigned npw = active & PMIC_KEY_POWER, nvd = active & PMIC_KEY_VOLDN;
+
+	if (npw && !k->pw)
+		ev |= CHG_KEY_PWR_DOWN;
+	else if (!npw && k->pw)
+		ev |= CHG_KEY_PWR_UP;
+	if (nvd && !k->vd)
+		ev |= CHG_KEY_VOLDN_DOWN;
+	if (npw)
+		ev |= CHG_KEY_PWR_HELD;
+	k->pw = npw;
+	k->vd = nvd;
+	return ev;
+}
+
+#if !defined(HOST_TEST)
+
+static uint64_t ms_now(void)
+{
+	uint64_t t, f;
+	__asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(t) : : "memory");
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+	return t / (f / 1000);
+}
+
+static void delay_ms(unsigned ms)
+{
+	uint64_t end = ms_now() + ms;
+	while (ms_now() < end)
+		;
 }
 
 /* ---- tiny string builder ---- */
@@ -223,11 +281,13 @@ static void enter_fastboot(uintptr_t dtb)
 void charge_run(uintptr_t dtb)
 {
 	uint64_t t = ms_now(), last_batt = t - BATT_MS, last_input = t, pw_t0 = 0;
-	unsigned raw_prev = 0, stable = 0, pw = 0, vd = 0;
+	struct charge_keys keys = { PMIC_KEY_ERR, 0, 0, 0, 0, 0 };
 	int pw_woke = 0, keys_ok = 0, key_errs = 0, no_keys_told = 0;
 
 	con_str("ENXERTO", "off-mode charging");
 	pmic_rc = pmic_init();
+	if (!pmic_rc)
+		pmic_pon_pullups();
 	backlight_init();
 	charge_ui_init();
 	refresh();
@@ -239,6 +299,8 @@ void charge_run(uintptr_t dtb)
 		/* keys: a new state counts after two equal samples (40 ms) */
 		unsigned raw = pmic_keys();
 		if (raw & PMIC_KEY_ERR) {
+			keys.raw_prev = PMIC_KEY_ERR;
+			keys.stable = 0;
 			if (++key_errs >= 5 && !keys_ok && !no_keys_told) {
 				/* no input possible: keep the screen on and tell the user how to leave */
 				no_keys_told = 1;
@@ -247,38 +309,32 @@ void charge_run(uintptr_t dtb)
 		} else {
 			key_errs = 0;
 			keys_ok = 1;
-			stable = raw == raw_prev ? stable + 1 : 0;
-			raw_prev = raw;
-			if (stable >= 1) {
-				unsigned npw = raw & PMIC_KEY_POWER, nvd = raw & PMIC_KEY_VOLDN;
-
-				if (npw && !pw) {		/* power pressed */
-					pw_t0 = t;
-					pw_woke = !screen_on;
-					last_input = t;
-					if (!screen_on)
-						wake();
-				} else if (!npw && pw) {	/* power released */
-					last_input = t;
-					if (t - pw_t0 < HOLD_MS && !pw_woke && screen_on)
-						blank();
+			unsigned ev = charge_keys_step(&keys, raw);
+			if (ev & CHG_KEY_PWR_DOWN) {		/* power pressed */
+				pw_t0 = t;
+				pw_woke = !screen_on;
+				last_input = t;
+				if (!screen_on)
+					wake();
+			} else if (ev & CHG_KEY_PWR_UP) {	/* power released */
+				last_input = t;
+				if (t - pw_t0 < HOLD_MS && !pw_woke && screen_on)
+					blank();
+			}
+			if (ev & CHG_KEY_VOLDN_DOWN) {		/* volume down pressed */
+				last_input = t;
+				if (!screen_on) {
+					wake();
+				} else {
+					enter_fastboot(dtb);
+					last_input = ms_now();
 				}
-				if (nvd && !vd) {		/* volume down pressed */
-					last_input = t;
-					if (!screen_on) {
-						wake();
-					} else {
-						enter_fastboot(dtb);
-						last_input = ms_now();
-					}
-					raw_prev = stable = 0;
-				}
-				pw = npw;
-				vd = nvd;
-				if (pw && t - pw_t0 >= HOLD_MS) {
-					charge_ui_notice("Starting iOS...", TEXT);
-					return;
-				}
+				keys.raw_prev = PMIC_KEY_ERR;
+				keys.stable = 0;
+			}
+			if ((ev & CHG_KEY_PWR_HELD) && t - pw_t0 >= HOLD_MS) {
+				charge_ui_notice("Starting iOS...", TEXT);
+				return;
 			}
 		}
 
@@ -292,3 +348,4 @@ void charge_run(uintptr_t dtb)
 		delay_ms(POLL_MS);
 	}
 }
+#endif /* !HOST_TEST */

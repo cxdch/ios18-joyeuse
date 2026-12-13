@@ -25,6 +25,7 @@
 #include "fdt.h"
 #include "loader.h"
 #include "mmu.h"
+#include "pmic.h"
 #include "storage.h"
 #include "ufs.h"
 #include "usb_dwc3.h"
@@ -146,14 +147,24 @@ static uint64_t smc(uint64_t fn)
 	return x0;
 }
 
-/* Like shim.c reset(): IMEM restart reason, PSCI SYSTEM_RESET, PS_HOLD as the fallback. */
+/* Like xnu bergamota_reboot.c (0137/1200): PON_SOFT_RB_SPARE + IMEM restart reason, PS_HOLD = 0, PSCI fallback on joyeuse. */
 static void __attribute__((noreturn)) hw_reset(uint32_t reason)
 {
 	usb_dwc3_stop();
+#if defined(BOARD_JOYEUSE)
+	(void)pmic_pon_reboot_mode(reason == RESTART_BOOTLOADER ? 2u : 0u);
+	*(volatile uint32_t *)IMEM_RESTART_REASON = reason;
+	__asm__ volatile("dsb sy" ::: "memory");
+	*(volatile uint32_t *)PSHOLD = 0;
+	__asm__ volatile("dsb sy" ::: "memory");
+	delay_ms(2000);
+	smc(PSCI_SYSTEM_RESET);
+#else
 	*(volatile uint32_t *)IMEM_RESTART_REASON = reason;
 	__asm__ volatile("dsb sy" ::: "memory");
 	smc(PSCI_SYSTEM_RESET);
 	*(volatile uint32_t *)PSHOLD = 0;
+#endif
 	for (;;)
 		__asm__ volatile("wfe");
 }
