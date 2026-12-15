@@ -1,0 +1,128 @@
+--- a/bsd/dev/bergamota_a630.c
++++ b/bsd/dev/bergamota_a630.c
+@@ -3378,6 +3378,8 @@
+ #define DST_INFO_RGBA8_LINEAR           0x30u
+ #define RB_DBG_ECO_CNTL_BLIT_A630       0x05100000u     /* freedreno_devices.py, a630 magic_regs */
+ #define RB_CCU_CNTL_SYSMEM_A630         0x10000000u     /* colour cache after 2 CCUs x 64 KiB of depth: bypass */
++#define RB_DBG_ECO_CNTL_BLIT_A618       0x04100000u     /* freedreno_devices.py, a618 magic_regs (a6xx.hpp kMagicRbDbgEcoCntl) */
++#define RB_CCU_CNTL_SYSMEM_A618         0x08000000u     /* 1 CCU x 64 KiB depth cache, color cache at 0x10000 */
+ #define CP_BLIT                         44
+ #define CP_BLIT_OP_SCALE                3
+ #define EVT_LABEL                       0x3f
+@@ -3473,7 +3475,7 @@
+ 
+ 	ib[n++] = pkt7(CP_WAIT_FOR_IDLE, 0);
+ 	ib[n++] = pkt4(A6XX_RB_CCU_CNTL, 1);    /* a client batch may have left the CCU in GMEM layout */
+-	ib[n++] = RB_CCU_CNTL_SYSMEM_A630;
++	ib[n++] = bergamota_board_joyeuse() ? RB_CCU_CNTL_SYSMEM_A618 : RB_CCU_CNTL_SYSMEM_A630;
+ 	ib[n++] = pkt4(A6XX_RB_2D_BLIT_CNTL, 1);
+ 	ib[n++] = BLIT_CNTL_RGBA8;
+ 	ib[n++] = pkt4(A6XX_GRAS_2D_BLIT_CNTL, 1);
+@@ -3505,12 +3507,12 @@
+ 	ib[n++] = EVT_LABEL;
+ 	ib[n++] = pkt7(CP_WAIT_FOR_IDLE, 0);
+ 	ib[n++] = pkt4(A6XX_RB_DBG_ECO_CNTL, 1);
+-	ib[n++] = RB_DBG_ECO_CNTL_BLIT_A630;
++	ib[n++] = bergamota_board_joyeuse() ? RB_DBG_ECO_CNTL_BLIT_A618 : RB_DBG_ECO_CNTL_BLIT_A630;
+ 	ib[n++] = pkt7(CP_BLIT, 1);
+ 	ib[n++] = CP_BLIT_OP_SCALE;
+ 	ib[n++] = pkt7(CP_WAIT_FOR_IDLE, 0);
+ 	ib[n++] = pkt4(A6XX_RB_DBG_ECO_CNTL, 1);
+-	ib[n++] = 0;
++	ib[n++] = bergamota_board_joyeuse() ? RB_DBG_ECO_CNTL_BLIT_A618 : 0;
+ 	ib[n++] = pkt7(CP_EVENT_WRITE, 4);              /* the copy out of the colour cache, before the fence */
+ 	ib[n++] = EVT_PC_CCU_FLUSH_COLOR_TS;
+ 	ib[n++] = (uint32_t)junk;
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -361,7 +361,7 @@
+ 	 * released (set by zcPoll on the work loop). Compared as signed differences (ids wrap).
+ 	 */
+ 	bool          fSwapSync;
+-	uint32_t      fSwapNewest, fSwapScanID, fSwapPrevScan, fSwapDone, fCurSwapID;
++	uint32_t      fSwapNewest, fSwapScanID, fSwapPrevScan, fSwapDone, fCurSwapID, fCopyDone;
+ 	uint32_t      fPendFence;       /* 0229: newest GPU fence submitted when the pending swap arrived */
+ 	uint64_t      fPendAbs;         /* 0229: when it arrived */
+ 	bool          gpuGateOpen(uint64_t now);
+@@ -642,12 +642,8 @@
+ 		PE_parse_boot_argn("bergamotafb_direct", &directReq, sizeof(directReq));
+ 		if (directReq) {
+ 			hwReq = 1;      /* the QSEED3 scaler turns the canvas into the panel rectangle */
+-			if (bergamota_board_beryllium()) {
+-				fDirect = true;
+-				IOLog("BERGAMOTA FB: bergamotafb_direct=1: hardware scaler, page flipping and zero-copy scanout requested\n");
+-			} else {
+-				IOLog("BERGAMOTA FB: bergamotafb_direct=1 on joyeuse: lowpool not configured; using hardware scaler + page flipping\n");
+-			}
++			fDirect = true;
++			IOLog("BERGAMOTA FB: bergamotafb_direct=1: hardware scaler, page flipping and zero-copy scanout requested\n");
+ 		}
+ 	}
+ 	if (hwReq && fScale == 0 && !scaleGiven && (fLogicalW != fWidth || fLogicalH != fHeight)) {
+@@ -729,9 +725,7 @@
+ 		}
+ 		int smmuLevel = 0, zcReq = 0;
+ 		PE_parse_boot_argn("bergamotafb_smmu", &smmuLevel, sizeof(smmuLevel));
+-		if (bergamota_board_beryllium()) {
+-			PE_parse_boot_argn("bergamotafb_zc", &zcReq, sizeof(zcReq));
+-		}
++		PE_parse_boot_argn("bergamotafb_zc", &zcReq, sizeof(zcReq));
+ 		if (fDirect) {
+ 			zcReq = 1;
+ 		}
+@@ -2348,6 +2342,35 @@
+ IOReturn
+ AppleCLCD::swapWaitInner(uint32_t id)
+ {
++	if (!fEarly) {
++		if (fPowerOff || id <= 1) {
++			return kIOReturnSuccess;
++		}
++		if ((int32_t)(id - __atomic_load_n(&fSwapNewest, __ATOMIC_ACQUIRE)) > 0) {
++			return kIOReturnSuccess;        /* not a swap we know */
++		}
++		uint32_t target = id - 1;
++		if ((int32_t)(__atomic_load_n(&fCopyDone, __ATOMIC_ACQUIRE) - target) >= 0) {
++			return kIOReturnSuccess;
++		}
++		uint64_t t0 = mach_absolute_time(), limit;
++		nanoseconds_to_absolutetime(120ull * NSEC_PER_MSEC, &limit);
++		for (;;) {
++			if (fPowerOff || (int32_t)(__atomic_load_n(&fCopyDone, __ATOMIC_ACQUIRE) - target) >= 0) {
++				fSt.swapWaits++;
++				fSt.swapWaitAbs += mach_absolute_time() - t0;
++				return kIOReturnSuccess;
++			}
++			uint64_t now = mach_absolute_time();
++			if (now - t0 > limit) {
++				fSt.swapWaits++;
++				fSt.swapWaitAbs += now - t0;
++				fSt.swapWaitTimeouts++;
++				return kIOReturnBusy;
++			}
++			delay_for_interval(250, NSEC_PER_USEC);
++		}
++	}
+ 	if (!fSwapSync || !fEarly || fPowerOff || id == 0 || fSwapTimer == NULL) {
+ 		return kIOReturnSuccess;
+ 	}
+@@ -3643,6 +3666,9 @@
+ 		fSt.emptySwaps++;
+ 		if (!fEmptyBlackArmed) {
+ 			fSt.emptyKept++;
++			if ((int32_t)(fCurSwapID - __atomic_load_n(&fCopyDone, __ATOMIC_ACQUIRE)) > 0) {
++				__atomic_store_n(&fCopyDone, fCurSwapID, __ATOMIC_RELEASE);
++			}
+ 			return;
+ 		}
+ 	}
+@@ -3798,6 +3824,9 @@
+ 		fHudCopyMaxAbs = tcpd;
+ 	}
+ 	fCopyFrames++;
++	if ((int32_t)(fCurSwapID - __atomic_load_n(&fCopyDone, __ATOMIC_ACQUIRE)) > 0) {
++		__atomic_store_n(&fCopyDone, fCurSwapID, __ATOMIC_RELEASE);
++	}
+ 	if (fZc && ((fZcFrames + fCopyFrames) & 255) == 0) {
+ 		zcStats("counters");
+ 	}
