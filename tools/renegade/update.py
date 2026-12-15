@@ -308,6 +308,7 @@ def main():
         metal = False
         if os.environ.get('RENEGADE_NO_CRIMSON') != '1':
             metal = rt.crimson(mnt)
+        rt.arcturus(mnt)
         rt.firstboot(mnt, appreg=feats['appreg'], jb=feats['jb'], wallpaper=feats['wallpaper'], metal=metal)
         if os.environ.get('RENEGADE_DISABLE_CRYPTEXD') == '1':
             rt.cryptexd(mnt)

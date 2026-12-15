@@ -1,0 +1,23 @@
+diff --git a/iokit/Kernel/arm/BergamotaFramebuffer.cpp b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+index b22323b..a679186 100644
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -594,10 +594,17 @@ AppleCLCD::start(IOService *provider)
+ 		 * calls [[class alloc] initWithAcceleratorPort:] in each process that asks for a device. Chlorophyll's
+ 		 * CHLDevice declines (nil: no device, as without the properties) when the GPU is not ready, when
+ 		 * /System/Library/Extensions/Chlorophyll.bundle/chlorophyll.off exists, or for processes in /System/Library/Extensions/Chlorophyll.bundle/chlorophyll.deny.
++		 * Patch 1227: boot-arg arcturus=1 selects /System/Library/Extensions/ArcturusEngine.bundle (ArcturusDevice).
+ 		 */
+ 		uint32_t chlorophyll = 0;
++		uint32_t arcturus = 0;
+ 		(void)PE_parse_boot_argn("chlorophyll", &chlorophyll, sizeof(chlorophyll));
+-		if (chlorophyll) {
++		(void)PE_parse_boot_argn("arcturus", &arcturus, sizeof(arcturus));
++		if (arcturus) {
++			accel->setProperty("MetalPluginName", "ArcturusEngine");
++			accel->setProperty("MetalPluginClassName", "ArcturusDevice");
++			IOLog("BERGAMOTA FB: IOAcceleratorES names ArcturusEngine.bundle as the Metal driver (arcturus=1)\n");
++		} else if (chlorophyll) {
+ 			accel->setProperty("MetalPluginName", "Chlorophyll");
+ 			accel->setProperty("MetalPluginClassName", "CHLDevice");
+ 			IOLog("BERGAMOTA FB: IOAcceleratorES names Chlorophyll.bundle as the Metal driver (chlorophyll=1)\n");

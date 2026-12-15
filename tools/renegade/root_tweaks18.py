@@ -1244,6 +1244,35 @@ exit 0
 '''
 
 
+def arcturus_dir():
+    return os.environ.get('RENEGADE_ARCTURUS_DIR') or os.path.join(REPO, 'research/arcturus-build/out')
+
+
+def arcturus(root):
+    """Install ArcturusEngine.bundle and arcturus-engine-probe (Adreno 618 Metal driver)."""
+    if os.environ.get('RENEGADE_NO_ARCTURUS') == '1':
+        return False
+    src = arcturus_dir()
+    bundle_bin = os.path.join(src, 'ArcturusEngine.bundle', 'ArcturusEngine')
+    bundle_plist = os.path.join(src, 'ArcturusEngine.bundle', 'Info.plist')
+    if not (os.path.isfile(bundle_bin) and os.path.isfile(bundle_plist)):
+        print('arcturus: %s missing ArcturusEngine.bundle (tools/build-arcturus-a618.sh): skipped' % src)
+        note_skip('arcturus', 'ArcturusEngine.bundle not found in ' + src)
+        return False
+    dst_bundle = os.path.join(root, 'System/Library/Extensions/ArcturusEngine.bundle')
+    os.makedirs(dst_bundle, exist_ok=True)
+    os.chown(dst_bundle, 0, 0)
+    os.chmod(dst_bundle, 0o755)
+    install_file(bundle_bin, os.path.join(dst_bundle, 'ArcturusEngine'), 0o755)
+    install_file(bundle_plist, os.path.join(dst_bundle, 'Info.plist'), 0o644)
+    print('arcturus: /System/Library/Extensions/ArcturusEngine.bundle installed from', src)
+    probe_src = os.path.join(src, 'arcturus-engine-probe')
+    if os.path.isfile(probe_src):
+        install_file(probe_src, os.path.join(root, 'usr/local/bin/arcturus-engine-probe'), 0o755)
+        print('arcturus: /usr/local/bin/arcturus-engine-probe installed')
+    return True
+
+
 def firstboot(root, appreg=True, jb=True, wallpaper=True, metal=False):
     """First-boot job: app registration with bergamotauicache and, when the root has /var/jb, the jailbreak post-install
     (Sileo and TrollStore registration). Runs from the launchd.plist cache, needs /bin/sh (dash, ssh tweak). Disables
@@ -1557,6 +1586,7 @@ def auto(root):
     metal = False
     if os.environ.get('RENEGADE_NO_CRIMSON') != '1':
         metal = crimson(root)
+    arcturus(root)
     if os.environ.get('RENEGADE_SENSORBRIDGE') == '1':
         sensorbridge(root)      # after crimson(): its inject takes its load-command room first
     firstboot(root, appreg=enabled('appreg'), jb=enabled('jb'), wallpaper=enabled('wallpaper'), metal=metal)
