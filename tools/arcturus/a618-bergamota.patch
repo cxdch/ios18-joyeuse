@@ -267,6 +267,42 @@ index 79c774c..3c30da3 100644
      static constexpr uint64_t kGmemBytes = 512 * 1024;
      static constexpr uint64_t kMaxFrequencyHz = 550000000;
  
+diff --git a/include/arcturus-engine/gpu.hpp b/include/arcturus-engine/gpu.hpp
+index 3c34025..3308e45 100644
+--- a/include/arcturus-engine/gpu.hpp
++++ b/include/arcturus-engine/gpu.hpp
+@@ -114,6 +114,7 @@ public:
+     virtual void unmap(uint32_t handle, void* address) = 0;
+     // now, in nanoseconds of the clock the driver's deadlines are in (mach_continuous_time on the phone)
+     virtual int64_t nowNs() = 0;
++    virtual int boSync(uint32_t /*handle*/, uint64_t /*offset*/, uint64_t /*size*/) { return 0; }
+ };
+ 
+ // HakiosGPU's user client (Darwin only: src/iokit_transport.cpp). nullptr when there is no such service: no gpu=1,
+@@ -135,6 +136,7 @@ public:
+     uint64_t size() const { return size_; }
+     uint64_t gpuAddress() const { return iova_; }
+     void* cpu() const { return cpu_; }      // write-combined: write it in order, read it rarely
++    bool isSurface() const { return surface_; }
+ 
+ private:
+     friend class Gpu;
+@@ -149,6 +151,7 @@ private:
+     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown / pooled)
+     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
+     bool poolable_ = false;  // true for Bo allocated via newBo (eligible for Gpu pool reuse)
++    bool surface_ = false;   // true for Bo wrapping an IOSurface (needs BO_SYNC around non-coherent GPU access)
+ };
+ 
+ struct BoUse {
+@@ -228,6 +231,7 @@ public:
+     // until the GPU is done with the buffer (as Metal's -waitUntilCompleted needs for a buffer the CPU reads next)
+     int cpuPrep(const Bo& bo, uint32_t op, int64_t timeoutNs);
+     void cpuFini(const Bo& bo);
++    int boSync(const Bo& bo, uint64_t offset = 0, uint64_t size = 0);
+ 
+     Transport& transport() { return *t_; }
+ 
 diff --git a/runtime/ArcturusEngine.m b/runtime/ArcturusEngine.m
 index 2f7688a..7a8eb93 100644
 --- a/runtime/ArcturusEngine.m
@@ -281,10 +317,18 @@ index 2f7688a..7a8eb93 100644
  
  static uint64_t
 diff --git a/runtime/ArcturusEngineCA.m b/runtime/ArcturusEngineCA.m
-index 278a17a..b8464a6 100644
+index 278a17a..2a49d47 100644
 --- a/runtime/ArcturusEngineCA.m
 +++ b/runtime/ArcturusEngineCA.m
-@@ -3416,7 +3416,7 @@ hm_shared_cache_parent(const char *dir)
+@@ -2141,6 +2141,7 @@ HM_REFUSES_OUT_LOUD
+ 	struct hm_canary *_canary;               /* metal_canary: the draws' buffer bytes, fingerprinted at commit (hm_canary_*) */
+ 	unsigned _canaryCount;
+ 	uint64_t _commitSeq;                     /* (metal_canary) this process's commits, in order */
++	uint64_t _fbGateSeq;                     /* (1022/1024) backboardd async commit seq, raised on completion */
+ 	BOOL _wasHeld;                           /* (metal_canary) its commit was held for an event */
+ }
+ - (instancetype)initWithHakiosQueue:(ArcturusCommandQueue *)queue;
+@@ -3416,7 +3417,7 @@ hm_shared_cache_parent(const char *dir)
  	}
  	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
  	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
@@ -293,7 +337,7 @@ index 278a17a..b8464a6 100644
  	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
  	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
  	 * the object because the pointer is handed out for as long as the device lives. */
-@@ -7035,6 +7035,27 @@ hm_sched_old(void)
+@@ -7035,6 +7036,27 @@ hm_sched_old(void)
  static uint64_t hm_commit_seq, hm_completed_max_seq;    /* (metal_canary) commits numbered; the highest whose completion has come */
  static unsigned hm_completed_out_of_order;              /* completions that came after a later commit's */
  
@@ -321,36 +365,50 @@ index 278a17a..b8464a6 100644
  @implementation ArcturusCommandBuffer
  
  - (void)hakiosCanaryNote:(id)buffer offset:(uint64_t)offset stage:(unsigned)stage index:(unsigned)index
-@@ -8763,6 +8784,8 @@ hm_completed(arcturus_engine_cb *cb, void *context)
+@@ -8763,6 +8785,8 @@ hm_completed(arcturus_engine_cb *cb, void *context)
  	if (hm_fps_on()) {
  		hm_fps_encoded(_committedAt - _createdAt, !met || [_queue hakiosDeferring]);
  	}
-+	const uint64_t gateSeq = hm_is_backboardd() ? __atomic_add_fetch(&hm_fb_gate_seq, 1, __ATOMIC_ACQ_REL) : 0;
-+	if (gateSeq != 0) hm_fb_gate_raise("kern.bergamota_fb_gate_committed", gateSeq);
++	_fbGateSeq = hm_is_backboardd() ? __atomic_add_fetch(&hm_fb_gate_seq, 1, __ATOMIC_ACQ_REL) : 0;
++	if (_fbGateSeq != 0) hm_fb_gate_raise("kern.bergamota_fb_gate_committed", _fbGateSeq);
  	if (!met || [_queue hakiosDeferring]) {
  		/* held: committed to the GPU from the queue's own serial queue once every value it waits for has come */
  		NSArray *waits = [_waits copy];
-@@ -8791,6 +8814,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
- 			}
- 			[waits release];
- 			arcturus_engine_cb_commit(_cb, hm_completed, self);
-+			if (gateSeq != 0) hm_fb_gate_raise("kern.bergamota_fb_gate_submitted", gateSeq);
- 			dispatch_semaphore_signal(_sent);
- 			[self hakiosDeliverScheduled];
- 			[self release];
-@@ -8801,6 +8825,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
- 		const double began = hm_fps_on() ? hm_now() : 0.0;
+@@ -8973,6 +8997,11 @@ hm_completed(arcturus_engine_cb *cb, void *context)
+ {
+ 	NSArray *completed;
  
- 		arcturus_engine_cb_commit(_cb, hm_completed, self);
-+		if (gateSeq != 0) hm_fb_gate_raise("kern.bergamota_fb_gate_submitted", gateSeq);
- 		if (began != 0.0) hm_fps_commit(hm_now() - began);
- 	}
- 	if (_canaryCount != 0) {
++	if (_fbGateSeq != 0) {
++		hm_fb_gate_raise("kern.bergamota_fb_gate_submitted", _fbGateSeq);
++		_fbGateSeq = 0;
++	}
++
+ 	if (hm_canary_on() && _commitSeq != 0) {
+ 		uint64_t max = __atomic_load_n(&hm_completed_max_seq, __ATOMIC_RELAXED);
+ 		if (_commitSeq < max) {
 diff --git a/src/command.cpp b/src/command.cpp
-index 316d8d1..b2bf5d5 100644
+index 316d8d1..6bcd855 100644
 --- a/src/command.cpp
 +++ b/src/command.cpp
-@@ -804,9 +804,8 @@ std::shared_ptr<Texture> CommandQueue::nullTexture(std::string* why) {
+@@ -634,6 +634,17 @@ void CommandBuffer::finish(Status s, bool recycle) {
+             if (t.tuneKey != 0) queue_.tuned(t.tuneKey, t.tiles != 0, t.us);
+         }
+     }
++    if (s == kCompleted) {
++        // Clean and invalidate CPU cache lines of GPU-written IOSurfaces before consumers or scanout read DRAM.
++        std::vector<uint32_t> synced;
++        for (const BoUse& u : uses_) {
++            if (!u.write || u.bo == nullptr || !u.bo->isSurface()) continue;
++            const uint32_t h = u.bo->handle();
++            if (std::find(synced.begin(), synced.end(), h) != synced.end()) continue;
++            synced.push_back(h);
++            queue_.gpu().boSync(*u.bo);
++        }
++    }
+     if (recycle) {
+         // the GPU has finished with this buffer, or never had it: its slabs and the memory it kept go back, before the
+         // handlers, which touch nothing of them (the stamps they may read are held apart) and may let go of the queue
+@@ -804,9 +815,8 @@ std::shared_ptr<Texture> CommandQueue::nullTexture(std::string* why) {
  }
  
  namespace {
@@ -362,6 +420,24 @@ index 316d8d1..b2bf5d5 100644
  }  // namespace
  
  std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave, PrivateMemory* out, std::string* why) {
+@@ -879,6 +889,17 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
+     }
+     // the stream is written in order, as write-combined memory wants it, and read back by nobody
+     memcpy(cb->commands_->cpu(), w.data(), 4 * w.size());
++    {
++        // Flush CPU-written IOSurfaces to DRAM before Adreno reads them through a non-coherent SMMU context.
++        std::vector<uint32_t> synced;
++        for (const BoUse& u : cb->uses_) {
++            if (u.bo == nullptr || !u.bo->isSurface() || u.write) continue;
++            const uint32_t h = u.bo->handle();
++            if (std::find(synced.begin(), synced.end(), h) != synced.end()) continue;
++            synced.push_back(h);
++            gpu_.boSync(*u.bo);
++        }
++    }
+     std::unique_lock<std::mutex> g(lock_);  // the fences of one queue are handed out in commit order
+     // (its words are in the GPU's buffer now: the memory goes to the next command buffer, a few kept at most)
+     if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());
 diff --git a/src/compiler.cpp b/src/compiler.cpp
 index bcbf364..606e8dc 100644
 --- a/src/compiler.cpp
@@ -474,8 +550,32 @@ index 06e0d30..b9038dd 100644
          default: return EINVAL;                                      // (kIOReturnBadArgument there: VA_START, VA_SIZE among them)
          }
      }
+diff --git a/src/gpu.cpp b/src/gpu.cpp
+index 0fdf323..ba5a442 100644
+--- a/src/gpu.cpp
++++ b/src/gpu.cpp
+@@ -129,7 +129,9 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
+         return nullptr;
+     }
+     *out = SurfaceInfo{s.size, s.offset, s.rowBytes, s.width, s.height, s.pixelFormat, s.planes};
+-    return std::unique_ptr<Bo>(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
++    std::unique_ptr<Bo> bo(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
++    bo->surface_ = true;
++    return bo;
+ }
+ 
+ void Gpu::disown(Bo& bo) {
+@@ -314,4 +316,8 @@ void Gpu::cpuFini(const Bo& bo) {
+     t_->call(kGemCpuFini, &f, sizeof(f));
+ }
+ 
++int Gpu::boSync(const Bo& bo, uint64_t offset, uint64_t size) {
++    return t_->boSync(bo.handle(), offset, size);
++}
++
+ }  // namespace arcturus::engine
 diff --git a/src/iokit_transport.cpp b/src/iokit_transport.cpp
-index 1171e1b..050b384 100644
+index 1171e1b..396b348 100644
 --- a/src/iokit_transport.cpp
 +++ b/src/iokit_transport.cpp
 @@ -1,12 +1,14 @@
@@ -496,13 +596,22 @@ index 1171e1b..050b384 100644
  
  #include "arcturus-engine/gpu.hpp"
  
-@@ -14,35 +16,69 @@ namespace arcturus::engine {
+@@ -14,35 +16,78 @@ namespace arcturus::engine {
  
  namespace {
  
 +constexpr uint32_t kBergamotaPipe3D0 = 0x10;
 +constexpr uint32_t kBergamotaSelSurfaceBo = 0x71;
++constexpr uint32_t kBergamotaSelBoSync = 0x72;
 +constexpr uint32_t kBootProgressRequest = 0x7a;
++
++struct BergamotaBoSync {
++    uint32_t handle;
++    uint32_t flags;
++    uint64_t offset;
++    uint64_t size;
++};
++static_assert(sizeof(BergamotaBoSync) == 24, "bergamota_gpu_bo_sync layout");
 +
 +struct BergamotaSurfaceBoV1 {
 +    uint32_t surface_id;
@@ -583,9 +692,18 @@ index 1171e1b..050b384 100644
              return nullptr;
          }
          return reinterpret_cast<void*>(uintptr_t(address));
-@@ -58,26 +94,114 @@ public:
+@@ -57,27 +102,123 @@ public:
+         return int64_t(mach_continuous_time() * timebase_.numer / timebase_.denom);
      }
  
++    int boSync(uint32_t handle, uint64_t offset, uint64_t size) override {
++        if (!bergamota_) return 0;
++        BergamotaBoSync s{handle, 0, offset, size};
++        size_t returned = 0;
++        kern_return_t r = IOConnectCallStructMethod(c_, kBergamotaSelBoSync, &s, sizeof(s), nullptr, &returned);
++        return translateReturn(r, kBergamotaSelBoSync);
++    }
++
  private:
 +    int callBergamota(uint32_t request, void* data, size_t size) {
 +        if (request == kBootProgressRequest) {
