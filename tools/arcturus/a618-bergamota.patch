@@ -1,4 +1,18 @@
+diff --git a/Makefile b/Makefile
+index 70e4762..87dbbf6 100644
+--- a/Makefile
++++ b/Makefile
+@@ -123,7 +123,7 @@ endif
+ out/ios/libarcturus-engine.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp $(wildcard include/arcturus-engine/*.hpp)
+ 	@mkdir -p out/ios/obj
+ 	cd out/ios/obj && for f in $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp; do \
+-		$(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include -c ../../../$$f || exit 1; done
++		$(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include -c ../../../$$f -o $$(basename $$f .cpp).o || exit 1; done
+ 	rm -f $@ && $(IOS_AR) $@ out/ios/obj/*.o
+ 
+ # (and the front end's archive, as the host tests: a probe linked before the front end changed tests the old one)
 diff --git a/include/arcturus-engine/a6xx.hpp b/include/arcturus-engine/a6xx.hpp
+index 6624507..17c7a7b 100644
 --- a/include/arcturus-engine/a6xx.hpp
 +++ b/include/arcturus-engine/a6xx.hpp
 @@ -24,21 +24,20 @@
@@ -33,7 +47,7 @@ diff --git a/include/arcturus-engine/a6xx.hpp b/include/arcturus-engine/a6xx.hpp
  // ir3's "no register": regid(63, 0) = 63 << 2 | 0. The *CONSTID / *REGID fields take it for a value the shader does
  // not read (the work group size and offset constants, the linear local id), and it is what Mesa writes there.
  inline constexpr uint32_t kRegidNone = 0xfc;                 // not-in-headers: ir3/instr-a3xx.h INVALID_REG = regid(63, 0)
-@@ -144,12 +143,12 @@
+@@ -144,12 +143,12 @@ enum a6xx_format : uint32_t {
      // ASTC (LDR and sRGB alike: TEX_CONST_0.SRGB tells them apart), sampled only (fd6_format_table.c's _T_ rows)
      // ETC2 and EAC, 4 x 4 blocks of 8 or 16 bytes: sampled alone (fd6_format_table.c:290-299, _T_ rows)
      FMT6_ETC2_RG11_UNORM = 171,    // a6xx.xml.h:156
@@ -51,7 +65,7 @@ diff --git a/include/arcturus-engine/a6xx.hpp b/include/arcturus-engine/a6xx.hpp
      FMT6_ASTC_4x4 = 193,           // a6xx.xml.h:174
      FMT6_ASTC_5x4 = 194,           // a6xx.xml.h:175
      FMT6_ASTC_5x5 = 195,           // a6xx.xml.h:176
-@@ -306,7 +305,7 @@
+@@ -306,7 +305,7 @@ enum a6xx_marker : uint32_t {
      RM6_DIRECT_RENDER = 1,         // adreno_pm4.xml.h:519
      RM6_BIN_VISIBILITY = 2,        // adreno_pm4.xml.h:520  the binning pass (emit_binning_pass)
      RM6_BIN_RENDER_START = 4,      // adreno_pm4.xml.h:522  a GMEM tile's draws begin (tu6_emit_tile_select)
@@ -60,7 +74,7 @@ diff --git a/include/arcturus-engine/a6xx.hpp b/include/arcturus-engine/a6xx.hpp
      RM6_BIN_RESOLVE = 6,           // adreno_pm4.xml.h:524  the tile's store to memory (tu6_emit_tile_store)
      RM6_BIN_RENDER_END = 7,        // adreno_pm4.xml.h:525
      RM6_COMPUTE = 8,               // adreno_pm4.xml.h:526
-@@ -335,7 +334,7 @@
+@@ -335,7 +334,7 @@ enum Opcode : uint32_t {
      CP_WAIT_FOR_ME = 0x13,         // adreno_pm4.xml.h:270
      CP_SET_BIN_DATA5 = 0x2f,       // adreno_pm4.xml.h:227  a tile's visibility streams by address, 7 words (fd6_emit_tile_prep)
      CP_SET_BIN_DATA5_OFFSET = 0x2e,   // adreno_pm4.xml.h:329  ...by offsets from the VSC_*_ADDRESS registers, 4 words (tu6_emit_tile_select)
@@ -69,7 +83,7 @@ diff --git a/include/arcturus-engine/a6xx.hpp b/include/arcturus-engine/a6xx.hpp
      CP_WAIT_MEM_GTE = 0x14,        // adreno_pm4.xml.h:326  wait until a memory word >= REF (signed)
      CP_SKIP_IB2_ENABLE_GLOBAL = 0x1d,  // adreno_pm4.xml.h:294  1 word, 0 at pass begin and end (tu_cmd_buffer.cc:2134-2135, 2161-2162); undocumented
      CP_SKIP_IB2_ENABLE_LOCAL = 0x23,   // adreno_pm4.xml.h:295  1 word, 1: fd6 only ("I think that is not required", fd6_gmem.cc:2048)
-@@ -1324,12 +1323,12 @@
+@@ -1324,12 +1323,12 @@ constexpr uint32_t loadState6_0(uint32_t dstOff, a6xx_state_type type, a6xx_stat
  
  // CP_EXEC_CS_INDIRECT word 3 (A5XX_CP_EXEC_CS_INDIRECT_3, adreno_pm4.xml.h:2574-2584, the form turnip emits on a6xx,
  // tu_cmd_buffer.cc:7002-7008): the local size, each axis minus one, beside the group counts' address in words 1-2
@@ -88,7 +102,7 @@ diff --git a/include/arcturus-engine/a6xx.hpp b/include/arcturus-engine/a6xx.hpp
  constexpr uint32_t execCsIndirect3(uint32_t localX, uint32_t localY, uint32_t localZ) {
      return field(localX - 1, A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEX__SHIFT, A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEX__MASK) |
             field(localY - 1, A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY__SHIFT, A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY__MASK) |
-@@ -1392,31 +1391,35 @@
+@@ -1392,31 +1391,35 @@ struct RegWrite {
  
  // Mesa's per-chip "magic" values, as its generated freedreno_devices.h has them for this chip (__info14, the entry every
  // A635 chip id maps to). Mesa does not know what most of them mean either; they are what the blob writes.
@@ -148,7 +162,7 @@ diff --git a/include/arcturus-engine/a6xx.hpp b/include/arcturus-engine/a6xx.hpp
  // the border color table both TP base registers point at: Gallium's is FD6_MAX_BORDER_COLORS (256) entries of
  // sizeof(struct fd6_bcolor_entry) (128 bytes: 32 fp32/fp16/int words); zeros are a valid table (black, transparent)
  inline constexpr uint32_t kBorderColorBytes = 256 * 128;          // not-in-headers: fd6_texture.h FD6_MAX_BORDER_COLORS * FD6_BORDER_COLOR_SIZE
-@@ -1645,7 +1648,7 @@
+@@ -1645,7 +1648,7 @@ constexpr uint32_t hlsqInvalidateCmdAll() {
  }
  // RB_CCU_CNTL for rendering to memory on this chip: depth cache at 0, color cache after it, both full size
  // (the color offset is the depth cache's size: num_ccu * sysmem_per_ccu_depth_cache_size; the offsets' bit 21 goes
@@ -157,7 +171,7 @@ diff --git a/include/arcturus-engine/a6xx.hpp b/include/arcturus-engine/a6xx.hpp
  constexpr uint32_t rbCcuCntlSysmem(uint32_t colorOffset = kNumCcu * kSysmemPerCcuDepthCacheSize) {
      return (kHasGmemFastClear ? 0u : A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE) |
             (kConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u) | A6XX_RB_CCU_CNTL_DEPTH_OFFSET_HI(0) |
-@@ -3989,7 +3992,11 @@
+@@ -3989,7 +3992,11 @@ constexpr uint32_t regVfdDestCntlInstr(uint32_t i) { return REG_A6XX_VFD_DEST_CN
  // by 2^23 (exact: a float has 24 significant bits). A finite value round-trips exactly (tests/a6xx_test.cpp holds it
  // to memcpy); NaN gives the quiet NaN, an infinity 0x7f800000 with its sign.
  constexpr uint32_t fui(float f) {
@@ -169,7 +183,7 @@ diff --git a/include/arcturus-engine/a6xx.hpp b/include/arcturus-engine/a6xx.hpp
      if (f != f) {
          return 0x7fc00000u;
      }
-@@ -4099,13 +4106,13 @@
+@@ -4099,13 +4106,13 @@ constexpr uint32_t binControlGmem(bool lrzFeedback, uint32_t binw, uint32_t binh
  }
  // RB_CCU_CNTL for tiled rendering: the colour cache shrunk to its GMEM fraction and moved to GMEM's end, so the tiles
  // own everything below it (tu_cmd_buffer.cc tu6_emit_ccu_cntl, gmem: ccu_offset_gmem = gmem - num_ccu * color cache /
@@ -186,7 +200,7 @@ diff --git a/include/arcturus-engine/a6xx.hpp b/include/arcturus-engine/a6xx.hpp
  
  // hardware binning (fd6_gmem.cc emit_binning_pass, update_vsc_pipe, fd6_emit_tile_prep): the binning pass runs every draw's
  // vertex stage once over the whole window and the VSC writes, for each pipe of bins, which draws and primitives reach
-@@ -4116,9 +4123,9 @@
+@@ -4116,9 +4123,9 @@ inline constexpr uint32_t REG_A6XX_VSC_DRAW_STRM_SIZE_ADDRESS = 0x0c03;
  inline constexpr uint32_t REG_A6XX_VSC_BIN_COUNT = 0x0c06;                                   // a6xx.xml.h:4167  NX at 1, NY at 11
  inline constexpr uint32_t REG_A6XX_VSC_PIPE_CONFIG_REG = 0x0c10;                             // a6xx.xml.h:4184  32 of them: X 0-9, Y 10-19, W 20-25, H 26-31 (bins)
  inline constexpr uint32_t REG_A6XX_VSC_PRIM_STRM_ADDRESS = 0x0c30;                           // a6xx.xml.h:4211  64-bit, then PITCH 0x0c32, LIMIT 0x0c33
@@ -198,7 +212,7 @@ diff --git a/include/arcturus-engine/a6xx.hpp b/include/arcturus-engine/a6xx.hpp
  constexpr uint32_t vscBinSize(uint32_t w, uint32_t h) { return (w >> 5) | (h >> 4) << 8; }
  constexpr uint32_t vscBinCount(uint32_t nx, uint32_t ny) { return nx << 1 | ny << 11; }
  constexpr uint32_t vscPipeConfig(uint32_t x, uint32_t y, uint32_t w, uint32_t h) { return x | y << 10 | w << 20 | h << 26; }
-@@ -4130,7 +4137,7 @@
+@@ -4130,7 +4137,7 @@ constexpr uint32_t REG_A6XX_VSC_STATE_REG(uint32_t pipe) { return 0x0c38 + pipe;
  constexpr uint32_t cpRegTest0(uint32_t reg, uint32_t bit, bool skipWaitForMe) {   // adreno_pm4.xml.h:2664-2695: REG 0-17, BIT 20-24, SKIP_WAIT_FOR_ME 25
      return (reg & 0x3ffffu) | (bit & 31u) << 20 | (skipWaitForMe ? 1u << 25 : 0u);
  }
@@ -207,7 +221,7 @@ diff --git a/include/arcturus-engine/a6xx.hpp b/include/arcturus-engine/a6xx.hpp
  
  // RB_MRT_BUF_INFO[i]: fd6_view.c:408-413 (no UNK10; A6XX has no LOSSLESSCOMPEN)
  constexpr uint32_t rbMrtBufInfo(a6xx_format fmt, a6xx_tile_mode tile, a3xx_color_swap swap) {
-@@ -4357,7 +4364,7 @@
+@@ -4357,7 +4364,7 @@ enum a6xx_2d_ifmt : uint32_t {
  
  // RB_2D_BLIT_CNTL and GRAS_2D_BLIT_CNTL take the same word (r2d_setup_common writes one value to both)
  inline constexpr uint32_t REG_A6XX_RB_2D_BLIT_CNTL = 0x8c00;                                // a6xx.xml.h:6555
@@ -217,6 +231,7 @@ diff --git a/include/arcturus-engine/a6xx.hpp b/include/arcturus-engine/a6xx.hpp
  inline constexpr uint32_t A6XX_RB_2D_BLIT_CNTL_COLOR_FORMAT__MASK = 0x0000ff00;             // a6xx.xml.h:6570
  inline constexpr uint32_t A6XX_RB_2D_BLIT_CNTL_COLOR_FORMAT__SHIFT = 8;                     // a6xx.xml.h:6571
 diff --git a/include/arcturus-engine/compute.hpp b/include/arcturus-engine/compute.hpp
+index 9496876..72a3285 100644
 --- a/include/arcturus-engine/compute.hpp
 +++ b/include/arcturus-engine/compute.hpp
 @@ -25,6 +25,7 @@
@@ -227,7 +242,7 @@ diff --git a/include/arcturus-engine/compute.hpp b/include/arcturus-engine/compu
  #include "arcturus-engine/kernel.hpp"
  #include "arcturus-engine/pm4.hpp"
  
-@@ -110,7 +111,7 @@
+@@ -110,7 +111,7 @@ static_assert(kTableIbosAt + kMaxIbos * 64 <= kTableTexConstAt && kTableTexConst
  struct Options {
      bool prelude = true;        // SP_MODE_CONTROL, SP_PERFCTR_ENABLE, SP_FLOAT_CNTL, as computerator opens with
      bool invalidateCmd = true;  // HLSQ_INVALIDATE_CMD before the program
@@ -237,9 +252,10 @@ diff --git a/include/arcturus-engine/compute.hpp b/include/arcturus-engine/compu
      bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
      bool marker = true;         // CP_SET_MARKER RM6_COMPUTE
 diff --git a/include/arcturus-engine/fake_gpu.hpp b/include/arcturus-engine/fake_gpu.hpp
+index 79c774c..3c30da3 100644
 --- a/include/arcturus-engine/fake_gpu.hpp
 +++ b/include/arcturus-engine/fake_gpu.hpp
-@@ -218,9 +218,8 @@
+@@ -218,9 +218,8 @@ public:
      std::vector<DrawSeen> drawsSeen();
  
      // what the kernel says about this GPU, for the fake to say the same and for a test to check it does
@@ -251,34 +267,11 @@ diff --git a/include/arcturus-engine/fake_gpu.hpp b/include/arcturus-engine/fake
      static constexpr uint64_t kGmemBytes = 512 * 1024;
      static constexpr uint64_t kMaxFrequencyHz = 550000000;
  
-diff --git a/Makefile b/Makefile
---- a/Makefile
-+++ b/Makefile
-@@ -123,7 +123,7 @@
- out/ios/libarcturus-engine.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp $(wildcard include/arcturus-engine/*.hpp)
- 	@mkdir -p out/ios/obj
- 	cd out/ios/obj && for f in $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp; do \
--		$(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include -c ../../../$$f || exit 1; done
-+		$(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include -c ../../../$$f -o $$(basename $$f .cpp).o || exit 1; done
- 	rm -f $@ && $(IOS_AR) $@ out/ios/obj/*.o
- 
- # (and the front end's archive, as the host tests: a probe linked before the front end changed tests the old one)
-diff --git a/runtime/ArcturusEngineCA.m b/runtime/ArcturusEngineCA.m
---- a/runtime/ArcturusEngineCA.m
-+++ b/runtime/ArcturusEngineCA.m
-@@ -3416,7 +3416,7 @@
- 	}
- 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
- 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
--	_name = [[NSString alloc] initWithFormat:@"Adreno 642L (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
-+	_name = [[NSString alloc] initWithFormat:@"Adreno 618 (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
- 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
- 	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
- 	 * the object because the pointer is handed out for as long as the device lives. */
 diff --git a/runtime/ArcturusEngine.m b/runtime/ArcturusEngine.m
+index 2f7688a..7a8eb93 100644
 --- a/runtime/ArcturusEngine.m
 +++ b/runtime/ArcturusEngine.m
-@@ -61,7 +61,7 @@
+@@ -61,7 +61,7 @@ deviceInit(id self, SEL _cmd, unsigned int port)
  static id
  deviceName(__unused id self, __unused SEL _cmd)
  {
@@ -287,10 +280,77 @@ diff --git a/runtime/ArcturusEngine.m b/runtime/ArcturusEngine.m
  }
  
  static uint64_t
+diff --git a/runtime/ArcturusEngineCA.m b/runtime/ArcturusEngineCA.m
+index 278a17a..b8464a6 100644
+--- a/runtime/ArcturusEngineCA.m
++++ b/runtime/ArcturusEngineCA.m
+@@ -3416,7 +3416,7 @@ hm_shared_cache_parent(const char *dir)
+ 	}
+ 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
+ 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
+-	_name = [[NSString alloc] initWithFormat:@"Adreno 642L (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
++	_name = [[NSString alloc] initWithFormat:@"Adreno 618 (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
+ 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
+ 	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
+ 	 * the object because the pointer is handed out for as long as the device lives. */
+@@ -7035,6 +7035,27 @@ hm_sched_old(void)
+ static uint64_t hm_commit_seq, hm_completed_max_seq;    /* (metal_canary) commits numbered; the highest whose completion has come */
+ static unsigned hm_completed_out_of_order;              /* completions that came after a later commit's */
+ 
++static BOOL
++hm_is_backboardd(void)
++{
++	static dispatch_once_t once;
++	static BOOL is_bb;
++
++	dispatch_once(&once, ^{
++		const char *p = getprogname();
++		is_bb = p != NULL && strcmp(p, "backboardd") == 0;
++	});
++	return is_bb;
++}
++
++static uint64_t hm_fb_gate_seq;
++
++static void
++hm_fb_gate_raise(const char *name, uint64_t seq)
++{
++	(void)sysctlbyname(name, NULL, NULL, &seq, sizeof(seq));
++}
++
+ @implementation ArcturusCommandBuffer
+ 
+ - (void)hakiosCanaryNote:(id)buffer offset:(uint64_t)offset stage:(unsigned)stage index:(unsigned)index
+@@ -8763,6 +8784,8 @@ hm_completed(arcturus_engine_cb *cb, void *context)
+ 	if (hm_fps_on()) {
+ 		hm_fps_encoded(_committedAt - _createdAt, !met || [_queue hakiosDeferring]);
+ 	}
++	const uint64_t gateSeq = hm_is_backboardd() ? __atomic_add_fetch(&hm_fb_gate_seq, 1, __ATOMIC_ACQ_REL) : 0;
++	if (gateSeq != 0) hm_fb_gate_raise("kern.bergamota_fb_gate_committed", gateSeq);
+ 	if (!met || [_queue hakiosDeferring]) {
+ 		/* held: committed to the GPU from the queue's own serial queue once every value it waits for has come */
+ 		NSArray *waits = [_waits copy];
+@@ -8791,6 +8814,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
+ 			}
+ 			[waits release];
+ 			arcturus_engine_cb_commit(_cb, hm_completed, self);
++			if (gateSeq != 0) hm_fb_gate_raise("kern.bergamota_fb_gate_submitted", gateSeq);
+ 			dispatch_semaphore_signal(_sent);
+ 			[self hakiosDeliverScheduled];
+ 			[self release];
+@@ -8801,6 +8825,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
+ 		const double began = hm_fps_on() ? hm_now() : 0.0;
+ 
+ 		arcturus_engine_cb_commit(_cb, hm_completed, self);
++		if (gateSeq != 0) hm_fb_gate_raise("kern.bergamota_fb_gate_submitted", gateSeq);
+ 		if (began != 0.0) hm_fps_commit(hm_now() - began);
+ 	}
+ 	if (_canaryCount != 0) {
 diff --git a/src/command.cpp b/src/command.cpp
+index 316d8d1..b2bf5d5 100644
 --- a/src/command.cpp
 +++ b/src/command.cpp
-@@ -804,9 +804,8 @@
+@@ -804,9 +804,8 @@ std::shared_ptr<Texture> CommandQueue::nullTexture(std::string* why) {
  }
  
  namespace {
@@ -303,9 +363,10 @@ diff --git a/src/command.cpp b/src/command.cpp
  
  std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave, PrivateMemory* out, std::string* why) {
 diff --git a/src/compiler.cpp b/src/compiler.cpp
+index bcbf364..606e8dc 100644
 --- a/src/compiler.cpp
 +++ b/src/compiler.cpp
-@@ -120,7 +120,7 @@
+@@ -120,7 +120,7 @@ unsigned stageCachePrune() { return 0; }   // (no compiler, no stages of its own
  
  namespace {
  
@@ -314,7 +375,7 @@ diff --git a/src/compiler.cpp b/src/compiler.cpp
  // each thread that compiles: ir3 keeps state in the compiler object (compileStage turns its preamble off and on again),
  // and with one for the process and a lock around every compilation the window server's thread waited for whatever the
  // specialising thread had begun -- 1 to 2.5 s an uber shader variant on the phone, 140 of them behind Settings, and a
-@@ -1500,7 +1500,7 @@
+@@ -1500,7 +1500,7 @@ bool hasCompiler() { return theCompiler() != nullptr; }
  
  std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
      if (theCompiler() == nullptr) {
@@ -323,7 +384,7 @@ diff --git a/src/compiler.cpp b/src/compiler.cpp
          return nullptr;
      }
      Translation t;
-@@ -1791,7 +1791,7 @@
+@@ -1791,7 +1791,7 @@ std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionC
  
  bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t binding, size_t length,
                               std::vector<uint8_t>* mask, std::string* why) {
@@ -332,7 +393,7 @@ diff --git a/src/compiler.cpp b/src/compiler.cpp
      // the function's NIR as a specialisation starts from (the kept translation of the module), nothing folded
      KnownBuffer none;
      none.binding = binding;
-@@ -2005,7 +2005,7 @@
+@@ -2005,7 +2005,7 @@ std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t si
  std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
                                             const KnownBuffer* known, uint32_t fbSamples) {
      if (theCompiler() == nullptr) {
@@ -341,7 +402,7 @@ diff --git a/src/compiler.cpp b/src/compiler.cpp
          return nullptr;
      }
      // (said as it returns, found or compiled: the boot screen's bar)
-@@ -2274,7 +2274,7 @@
+@@ -2274,7 +2274,7 @@ std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name) {
  
  std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
      if (theCompiler() == nullptr) {
@@ -351,9 +412,10 @@ diff --git a/src/compiler.cpp b/src/compiler.cpp
      }
      const std::string name = kernelCacheName(bitcode, size, constants, tStageIn);
 diff --git a/src/fake_gpu.cpp b/src/fake_gpu.cpp
+index 06e0d30..b9038dd 100644
 --- a/src/fake_gpu.cpp
 +++ b/src/fake_gpu.cpp
-@@ -595,7 +595,7 @@
+@@ -595,7 +595,7 @@ bool FakeGpu::check2d(const uint32_t* d, const char* what, uint32_t i, bool samp
          const uint32_t ccu = reg(REG_A6XX_RB_CCU_CNTL);
          const uint64_t cache = uint64_t(fieldOf(ccu, A6XX_RB_CCU_CNTL_COLOR_OFFSET__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET__SHIFT)) << A6XX_RB_CCU_CNTL_COLOR_OFFSET__SCALE |
                                 uint64_t(fieldOf(ccu, A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI__SHIFT)) << 21;
@@ -362,7 +424,7 @@ diff --git a/src/fake_gpu.cpp b/src/fake_gpu.cpp
              fieldOf(d[2], A6XX_TEX_CONST_2_TYPE__MASK, A6XX_TEX_CONST_2_TYPE__SHIFT) != A6XX_TEX_2D ||
              fieldOf(d[5], A6XX_TEX_CONST_5_DEPTH__MASK, A6XX_TEX_CONST_5_DEPTH__SHIFT) != 1) {
              fault(who + text(": a GMEM read of pitch %llu at %#llx: ", pitch, base) + text("not the %llu-pixel bin's rows, ", binW) +
-@@ -753,11 +753,13 @@
+@@ -753,11 +753,13 @@ bool FakeGpu::execCs(const uint32_t* p, uint32_t count, bool indirect) {
          fault("SP_CS_CTRL_REG0 and HLSQ_CS_CNTL_1 disagree about the thread size");
          return false;
      }
@@ -378,7 +440,7 @@ diff --git a/src/fake_gpu.cpp b/src/fake_gpu.cpp
          fault("SP_CS_CTRL_REG1 and HLSQ_CS_CTRL_REG1 differ about shared memory and the constant split");
          return false;
      }
-@@ -1908,12 +1910,11 @@
+@@ -1908,12 +1910,11 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
              const uint64_t pitch = uint64_t(fieldOf(reg(REG_A6XX_RB_DEPTH_BUFFER_PITCH), A6XX_RB_DEPTH_BUFFER_PITCH__MASK, A6XX_RB_DEPTH_BUFFER_PITCH__SHIFT))
                                     << A6XX_RB_DEPTH_BUFFER_PITCH__SCALE;
              const uint64_t base = reg64(REG_A6XX_RB_DEPTH_BUFFER_BASE);
@@ -394,7 +456,7 @@ diff --git a/src/fake_gpu.cpp b/src/fake_gpu.cpp
                        text("%llu sample(s): not 4096-aligned, not a multiple of 256 a sample, narrower than the window, or outside every buffer", d.samples));
                  return false;
              }
-@@ -2840,7 +2841,7 @@
+@@ -2840,7 +2841,7 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
          case kParamChipId: p->value = kChipId | kSpeedBin << 32; return 0;
          case kParamMaxFreq: p->value = kMaxFrequencyHz; return 0;
          case kParamTimestamp: p->value = uint64_t(nowNs()); return 0;
@@ -403,7 +465,7 @@ diff --git a/src/fake_gpu.cpp b/src/fake_gpu.cpp
          case kParamPriorities: p->value = 1; return 0;
          case kParamPpPgtable: p->value = 0; return 0;
          case kParamFaults: p->value = stats_.recoveries; return 0;
-@@ -2848,7 +2849,7 @@
+@@ -2848,7 +2849,7 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
          case kParamHighestBankBit: p->value = 14; return 0;
          case kParamRaytracing: p->value = 0; return 0;
          case kParamUbwcSwizzle: p->value = 6; return 0;
@@ -413,6 +475,7 @@ diff --git a/src/fake_gpu.cpp b/src/fake_gpu.cpp
          }
      }
 diff --git a/src/iokit_transport.cpp b/src/iokit_transport.cpp
+index 1171e1b..050b384 100644
 --- a/src/iokit_transport.cpp
 +++ b/src/iokit_transport.cpp
 @@ -1,12 +1,14 @@
@@ -433,7 +496,7 @@ diff --git a/src/iokit_transport.cpp b/src/iokit_transport.cpp
  
  #include "arcturus-engine/gpu.hpp"
  
-@@ -14,35 +16,69 @@
+@@ -14,35 +16,69 @@ namespace arcturus::engine {
  
  namespace {
  
@@ -520,7 +583,7 @@ diff --git a/src/iokit_transport.cpp b/src/iokit_transport.cpp
              return nullptr;
          }
          return reinterpret_cast<void*>(uintptr_t(address));
-@@ -58,26 +94,114 @@
+@@ -58,26 +94,114 @@ public:
      }
  
  private:
@@ -640,9 +703,10 @@ diff --git a/src/iokit_transport.cpp b/src/iokit_transport.cpp
  
  }  // namespace arcturus::engine
 diff --git a/src/render.cpp b/src/render.cpp
+index b4d2383..40f74b3 100644
 --- a/src/render.cpp
 +++ b/src/render.cpp
-@@ -728,7 +728,7 @@
+@@ -728,7 +728,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
                  d.dword[0] |= A6XX_TEX_CONST_0_TILE_MODE(TILE6_2);
                  d.dword[2] = A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(gmem->binW * a.texture->info().bytesPerPixel * a.texture->samples());
                  d.dword[3] = 0;
@@ -651,7 +715,7 @@ diff --git a/src/render.cpp b/src/render.cpp
                  d.dword[5] &= A6XX_TEX_CONST_5_DEPTH__MASK;
                  for (uint32_t w = 6; w < 16; w++) d.dword[w] = 0;
              }
-@@ -980,6 +980,7 @@
+@@ -980,6 +980,7 @@ void fillStream(pm4::Stream& stream, const Texture& target, const ClearWords& c,
          regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(colorFmt(f), tile, f.swap, f.srgb), uint32_t(at), uint32_t(at >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(L.pitch))});
          regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
      }
@@ -659,7 +723,7 @@ diff --git a/src/render.cpp b/src/render.cpp
      command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
  }
  
-@@ -1026,6 +1027,7 @@
+@@ -1026,6 +1027,7 @@ void stencilClearStream(pm4::Stream& stream, const Texture& t, uint32_t value, u
      regs(stream, REG_A6XX_RB_2D_SRC_SOLID_C0, {value & 0xffu, 0, 0, 0});
      regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(FMT6_8_UINT, TILE6_3, WZYX, false), uint32_t(at), uint32_t(at >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(t.stencilPitch()))});
      regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
@@ -667,7 +731,7 @@ diff --git a/src/render.cpp b/src/render.cpp
      command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
      eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableStencilClearFlushAt, kStencilClearFlushValue, false);
      waitForWord(stream, table + kTableStencilClearFlushAt, kStencilClearFlushValue);
-@@ -2465,6 +2467,10 @@
+@@ -2465,6 +2467,10 @@ bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
      if (p.binW == 0) {
          p.cols = divUp(alignUp(w, kTileAlignW), kTileMaxW);
          p.binW = alignUp(divUp(w, p.cols), kTileAlignW);
@@ -678,7 +742,7 @@ diff --git a/src/render.cpp b/src/render.cpp
          const uint32_t stripRows = binRows(p, p.binW);
          // (square: of the bins GMEM holds -- each height a multiple of kTileAlignH with the widest bin that fits it, a
          // multiple of kTileAlignW -- the one closest to as tall as wide, as long as they stay within a quarter more than
-@@ -3081,6 +3087,7 @@
+@@ -3081,6 +3087,7 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
          regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(dstFmt, TILE6_LINEAR, dstSwap, srgb), uint32_t(to), uint32_t(to >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(DL.pitch))});
          regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
      }
@@ -686,7 +750,7 @@ diff --git a/src/render.cpp b/src/render.cpp
      command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
      // what a Clear's fill does after it, and then the pass's tail: the copy is in memory when the next thing reads it
      eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue, false);
-@@ -3116,6 +3123,7 @@
+@@ -3116,6 +3123,7 @@ void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t lengt
          regs(stream, REG_A6XX_SP_PS_2D_SRC_FLAGS, {0, 0, 0});
          regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(FMT6_8_UNORM, TILE6_LINEAR, WZYX, false), uint32_t(dbase), uint32_t(dbase >> 32), A6XX_RB_2D_DST_PITCH(dpitch)});
          regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
@@ -695,9 +759,10 @@ diff --git a/src/render.cpp b/src/render.cpp
          from += w;
          to += w;
 diff --git a/tools/check-a6xx.py b/tools/check-a6xx.py
+index 598c93b..8efd3ba 100644
 --- a/tools/check-a6xx.py
 +++ b/tools/check-a6xx.py
-@@ -108,6 +108,7 @@
+@@ -108,6 +108,7 @@ def evaluate(expr, env):
          ast.Add: lambda a, b: a + b,
          ast.Sub: lambda a, b: a - b,
          ast.Mult: lambda a, b: a * b,
@@ -706,6 +771,7 @@ diff --git a/tools/check-a6xx.py b/tools/check-a6xx.py
  
      def ev(n):
 diff --git a/tools/compiler-smoke.cc b/tools/compiler-smoke.cc
+index 8f8ce33..f203712 100644
 --- a/tools/compiler-smoke.cc
 +++ b/tools/compiler-smoke.cc
 @@ -3,7 +3,7 @@
@@ -717,7 +783,7 @@ diff --git a/tools/compiler-smoke.cc b/tools/compiler-smoke.cc
  //
  // It does, in order, what the driver will do: look the chip up in Mesa's
  // device table, create an ir3 compiler for it, translate the bitcode with the
-@@ -70,7 +70,7 @@
+@@ -70,7 +70,7 @@ const char* resourceKind(enum air_resource_kind k)
  
  int main(int argc, char** argv)
  {
@@ -727,9 +793,10 @@ diff --git a/tools/compiler-smoke.cc b/tools/compiler-smoke.cc
      for (int i = 1; i < argc; i++) {
          if (!strcmp(argv[i], "--chip-id") && i + 1 < argc)
 diff --git a/tools/ir3-kernel.cc b/tools/ir3-kernel.cc
+index a4c4d3a..7fef408 100644
 --- a/tools/ir3-kernel.cc
 +++ b/tools/ir3-kernel.cc
-@@ -181,7 +181,7 @@
+@@ -181,7 +181,7 @@ void emitCommentBlock(FILE* out, const std::string& text)
  
  int main(int argc, char** argv)
  {
@@ -738,7 +805,7 @@ diff --git a/tools/ir3-kernel.cc b/tools/ir3-kernel.cc
      const char* outPath = nullptr;
      const char* nameArg = nullptr;
      const char* inPath = nullptr;
-@@ -210,9 +210,7 @@
+@@ -210,9 +210,7 @@ int main(int argc, char** argv)
      if (!inPath)
          die("usage: ir3-kernel [--chip-id ID] [--name NAME] [-o fixture.hpp] kernel.asm");
  
@@ -750,9 +817,10 @@ diff --git a/tools/ir3-kernel.cc b/tools/ir3-kernel.cc
      devId.gpu_id = 0;
      devId.chip_id = chipId;
 diff --git a/tools/kernels.mk b/tools/kernels.mk
+index 61236ff..cde714f 100644
 --- a/tools/kernels.mk
 +++ b/tools/kernels.mk
-@@ -16,9 +16,8 @@
+@@ -16,9 +16,8 @@ MESA_HOST  ?= $(XNUDEPS)/build/mesa-host
  MESA_SRC   ?= $(MESA_HOST)/mesa-25.0.7
  MESA_BUILD ?= $(MESA_HOST)/build
  
@@ -765,9 +833,10 @@ diff --git a/tools/kernels.mk b/tools/kernels.mk
  # Mesa's headers want the same -D flags its own objects were compiled with
  # (HAVE_* for what the host has, _GNU_SOURCE, and so on): a header compiled
 diff --git a/tools/probe.cpp b/tools/probe.cpp
+index c83fb56..3c2a41a 100644
 --- a/tools/probe.cpp
 +++ b/tools/probe.cpp
-@@ -570,6 +570,7 @@
+@@ -570,6 +570,7 @@ static void msaaGmemProbe(Gpu& gpu, CommandQueue& queue, bool srgb = false) {
      std::string first, twinFirst;
      const uint64_t off = compare(sys, tiles, &past1, &worst, &first);
      const uint64_t twinOff = compare(sys, twin, &twinPast, &twinWorst, &twinFirst);
@@ -775,7 +844,58 @@ diff --git a/tools/probe.cpp b/tools/probe.cpp
      uint64_t changed = 0;
      for (uint32_t y = 0; y < H; y++)
          for (uint32_t x = 0; x < W; x++) changed += memcmp(sys.data() + y * out->bytesPerRow() + x * 4ull, "\x40\x80\xbf\xff", 4) != 0 &&
-@@ -1730,7 +1731,7 @@
+@@ -795,7 +796,7 @@ int main(int argc, char** argv) {
+             // 5a00. chain160_air (96 units) with its preload cut to 64 units: the control is the same kernel fully
+             // preloaded (5d2). Right here means the GPU fetches past a preload as it should and only the 127-unit edge
+             // is wrong; wrong here means no fetch past a preload works as this driver sets it up.
+-            {
++            if constexpr (a6xx::kChipId == 0x06030500u) {
+                 const uint32_t local[3] = {64, 1, 1};
+                 const uint32_t g3[3] = {16, 1, 1};
+                 static_cast<uint32_t*>(cbuf->contents())[0] = c;
+@@ -829,11 +830,13 @@ int main(int argc, char** argv) {
+                                std::to_string(x.preload) + " preloaded: " + std::to_string(right) + " of " + std::to_string(words) +
+                                " words the chain" + text + status(*cb, gpu));
+                 }
++            } else {
++                std::printf("probe: skip 5a00 preload-cut chain*_air checks (A635-precompiled fixture)\n");
+             }
+             // 5a0. chain220_air (134 units, 127 preloaded) before any other shader has run in this boot: no earlier program
+             // can have left lines in the SP's instruction cache. Compared with its run in 5d2, after a dozen other
+             // kernels, it tells a fetch past the preload that reads stale cache from one that reads the wrong memory.
+-            {
++            if constexpr (a6xx::kChipId == 0x06030500u) {
+                 const uint32_t local[3] = {64, 1, 1};
+                 static_cast<uint32_t*>(cbuf->contents())[0] = c;
+                 prefill();
+@@ -846,6 +849,8 @@ int main(int argc, char** argv) {
+                 report(cb->status() == CommandBuffer::kCompleted && right == words,
+                        "dispatch of chain220_air as the boot's first shader: " + std::to_string(right) + " of " + std::to_string(words) +
+                            " words the 220-step chain" + text + status(*cb, gpu));
++            } else {
++                std::printf("probe: skip 5a0 chain220_air check (A635-precompiled fixture)\n");
+             }
+             // 5a. a kernel of one `end`: the smallest CP_EXEC_CS there is. The fence must pass and nothing may be written.
+             prefill();
+@@ -949,7 +954,7 @@ int main(int argc, char** argv) {
+             // preload (the control, first), chain220 just passes it, long_chain is four times it. Every word must be the
+             // processor's chain of its own gid; the twin, the chain one step short, must disagree almost everywhere,
+             // which says the last steps ran. A length that hangs is reported, and the kernel's reset lets the rest run.
+-            {
++            if constexpr (a6xx::kChipId == 0x06030500u) {
+                 struct ChainCase {
+                     const Kernel* k;
+                     unsigned steps;
+@@ -988,6 +993,8 @@ int main(int argc, char** argv) {
+                                std::to_string(right) + " of " + std::to_string(words) + " words the " + std::to_string(ch.steps) +
+                                "-step chain, " + std::to_string(shortTwin) + " the one a step short" + where + status(*cb, gpu));
+                 }
++            } else {
++                std::printf("probe: skip 5d2 long chain*_air checks (A635-precompiled fixture)\n");
+             }
+             // 5e. how long a dispatch takes as the grid grows (fill_id_air: its descriptor is the buffer's size). Sizes that
+             // complete, never a search by hanging: the number for a size that did not complete is the error, not a time.
+@@ -1730,7 +1737,7 @@ int main(int argc, char** argv) {
                  const uint64_t words = t->buffer()->length() / 4;
                  for (uint64_t i = 0; i < words; i++) w[i] = canary;
                  const uint32_t groups[3] = {W / 8, H / 2, D - 1}, local82[3] = {8, 2, 1};
@@ -785,9 +905,10 @@ diff --git a/tools/probe.cpp b/tools/probe.cpp
                  const uint64_t slice = t->sliceBytes(), row = t->bytesPerRow();
                  for (uint32_t z = 0; z < D; z++) {
 diff --git a/validation/a6xx_test.cpp b/validation/a6xx_test.cpp
+index 4a2dd93..83e5d0b 100644
 --- a/validation/a6xx_test.cpp
 +++ b/validation/a6xx_test.cpp
-@@ -110,8 +110,8 @@
+@@ -110,8 +110,8 @@ TEST(a6xx_load_state6_word_0) {
      // one IBO descriptor: ST6_IBO (3) << 14 = 0xc000 | 0x20000 | 0x340000 | 1 << 22 = 0x400000
      CHECK_EQ(loadState6_0(0, ST6_IBO, SS6_INDIRECT, SB6_CS_SHADER, 1), 0x0076c000u);
      // the shader preload is capped at the instruction cache, and that fits the 10-bit NUM_UNIT
@@ -798,7 +919,7 @@ diff --git a/validation/a6xx_test.cpp b/validation/a6xx_test.cpp
      // the source address: the low word keeps bits 31:2, the high word is whole
      CHECK_EQ(CP_LOAD_STATE6_1_EXT_SRC_ADDR(0x1000), 0x1000u);
      CHECK_EQ(CP_LOAD_STATE6_1_EXT_SRC_ADDR(0x1003), 0x1000u);
-@@ -282,10 +282,10 @@
+@@ -282,10 +282,10 @@ TEST(a6xx_private_memory_fields_are_scaled) {
      CHECK_EQ(A6XX_SP_CS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(0x3ffff000), 0x3ffffu);
      CHECK_EQ(A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET_OFFSET(0x800), 1u);
      CHECK_EQ(A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET_OFFSET(0x10000), 0x20u);
@@ -813,7 +934,7 @@ diff --git a/validation/a6xx_test.cpp b/validation/a6xx_test.cpp
  }
  
  TEST(a6xx_dispatch_words) {
-@@ -331,10 +331,10 @@
+@@ -331,10 +331,10 @@ TEST(a6xx_batch_start_words) {
      // SP_PERFCTR_ENABLE: the six stage bits
      CHECK_EQ(spPerfctrEnableAll(), 0x3fu);
      // RB_CCU_CNTL for rendering to memory on this chip: depth cache at 0, color cache after it at
@@ -827,7 +948,7 @@ diff --git a/validation/a6xx_test.cpp b/validation/a6xx_test.cpp
      CHECK_EQ(A6XX_RB_CCU_CNTL_DEPTH_OFFSET(0x1000), 0x1000u);
      CHECK_EQ(A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI(1), 0x200u);
      CHECK_EQ(A6XX_RB_CCU_CNTL_DEPTH_CACHE_SIZE(CCU_CACHE_SIZE_QUARTER), 0x800u);
-@@ -365,7 +365,7 @@
+@@ -365,7 +365,7 @@ TEST(a6xx_batch_start_words) {
      CHECK_EQ(kStaticState[1].reg, REG_A6XX_SP_FLOAT_CNTL);
      CHECK_EQ(kStaticState[1].value, 0x8u);
      CHECK_EQ(kStaticState[5].reg, REG_A6XX_TPL1_DBG_ECO_CNTL);
@@ -836,7 +957,7 @@ diff --git a/validation/a6xx_test.cpp b/validation/a6xx_test.cpp
      CHECK_EQ(kStaticState[19].reg, REG_A6XX_SP_MODE_CONTROL);
      CHECK_EQ(kStaticState[19].value, 0x5u);
      CHECK_EQ(kStaticState[23].reg, REG_A6XX_PC_MODE_CNTL);
-@@ -386,11 +386,11 @@
+@@ -386,11 +386,11 @@ TEST(a6xx_batch_start_words) {
      for (const RegWrite& w : kStaticState) {
          CHECK(w.reg >= 0x0e12 && w.reg <= 0xbe04);
      }
@@ -853,7 +974,7 @@ diff --git a/validation/a6xx_test.cpp b/validation/a6xx_test.cpp
      CHECK_EQ(kBorderColorBytes, 32768u);
  }
  
-@@ -744,7 +744,7 @@
+@@ -744,7 +744,7 @@ TEST(a6xx_first_draw_program_words) {
      CHECK_EQ(hlsqFsCntl0(THREAD128, true), 0x3u);
      CHECK_EQ(hlsqFsCntl0(THREAD64, false), 0u);
      // the stage loads: NUM_UNIT is capped at the instruction cache, as compute's is
@@ -863,9 +984,10 @@ diff --git a/validation/a6xx_test.cpp b/validation/a6xx_test.cpp
      CHECK_EQ(A6XX_SP_VS_PVT_MEM_PARAM_MEMSIZEPERITEM(512), 1u);
      CHECK_EQ(A6XX_SP_FS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(0x1000), 1u);
 diff --git a/validation/c_api_test.cpp b/validation/c_api_test.cpp
+index 09ca750..884f820 100644
 --- a/validation/c_api_test.cpp
 +++ b/validation/c_api_test.cpp
-@@ -22,7 +22,7 @@
+@@ -22,7 +22,7 @@ void counted(arcturus_engine_cb* cb, void* context) {
  TEST(c_api_copy_and_callbacks) {
      arcturus_engine_device* d = arcturus_engine_open_fake();
      CHECK(d != nullptr);
@@ -874,7 +996,7 @@ diff --git a/validation/c_api_test.cpp b/validation/c_api_test.cpp
      arcturus_engine_buffer* a = arcturus_engine_buffer_new(d, 4096);
      arcturus_engine_buffer* b = arcturus_engine_buffer_new(d, 4096);
      CHECK_EQ(arcturus_engine_buffer_length(a), 4096ull);
-@@ -61,7 +61,7 @@
+@@ -61,7 +61,7 @@ TEST(c_api_copy_and_callbacks) {
      arcturus_engine_queue_free(q);
      arcturus_engine_close(d);
      CHECK(arcturus_engine_open() == nullptr);      // no kernel GPU on this machine
@@ -884,9 +1006,10 @@ diff --git a/validation/c_api_test.cpp b/validation/c_api_test.cpp
      CHECK(!arcturus_engine_chip_known(0x06060000)); // another Adreno: the tables here would hang it
      CHECK(strlen(arcturus_engine_error()) > 0);
 diff --git a/validation/command_test.cpp b/validation/command_test.cpp
+index 577dc90..a021e26 100644
 --- a/validation/command_test.cpp
 +++ b/validation/command_test.cpp
-@@ -44,9 +44,9 @@
+@@ -44,9 +44,9 @@ TEST(gpu_params) {
      CHECK_EQ(r.gpu->param(kParamGpuId, &v), 0);
      CHECK_EQ(v, 0ull);                                      // "GPU_ID: none, the chip ID says it"
      CHECK_EQ(r.gpu->param(kParamChipId, &v), 0);
@@ -898,7 +1021,7 @@ diff --git a/validation/command_test.cpp b/validation/command_test.cpp
      CHECK_EQ(r.gpu->param(kParamGmemSize, &v), 0);
      CHECK_EQ(v, 512ull * 1024);
      CHECK_EQ(r.gpu->param(kParamMaxFreq, &v), 0);
-@@ -60,7 +60,7 @@
+@@ -60,7 +60,7 @@ TEST(gpu_params) {
      CHECK_EQ(r.gpu->param(kParamUbwcSwizzle, &v), 0);
      CHECK_EQ(v, 6ull);
      CHECK_EQ(r.gpu->param(kParamMacrotileMode, &v), 0);
@@ -908,9 +1031,10 @@ diff --git a/validation/command_test.cpp b/validation/command_test.cpp
      CHECK_EQ(r.gpu->param(0x0f, &v), EINVAL);               // VA_SIZE
      CHECK_EQ(r.gpu->param(0x99, &v), EINVAL);
 diff --git a/validation/compute_test.cpp b/validation/compute_test.cpp
+index ff8b070..37a7804 100644
 --- a/validation/compute_test.cpp
 +++ b/validation/compute_test.cpp
-@@ -162,8 +162,8 @@
+@@ -162,8 +162,8 @@ TEST(a_dispatch_gets_private_memory_and_the_threadgroup_memory_its_encoder_sets)
      auto at = [&](uint32_t reg) { size_t i = e.findReg(reg); return i == size_t(-1) ? 0xdeadbeefu : e.stream.words()[i]; };
      CHECK_EQ(at(REG_A6XX_SP_CS_PVT_MEM_PARAM), A6XX_SP_CS_PVT_MEM_PARAM_MEMSIZEPERITEM(512));
      CHECK_EQ(at(REG_A6XX_SP_CS_PVT_MEM_PARAM + 1), uint32_t(scratch->gpuAddress()));
@@ -921,7 +1045,7 @@ diff --git a/validation/compute_test.cpp b/validation/compute_test.cpp
      // through a command buffer the queue's own is bound, and the fake takes the dispatch
      auto cb = r.queue->commandBuffer();
      CHECK(cb->dispatch(k, kGroups16, nullptr, {Binding{out.get(), 0}}));
-@@ -180,7 +180,11 @@
+@@ -180,7 +180,11 @@ TEST(a_dispatch_gets_private_memory_and_the_threadgroup_memory_its_encoder_sets)
      Encoded big(r, kernels::fill_id, kGroups16, nullptr, tg);
      CHECK(big.ok);
      CHECK_EQ(sharedField(big.stream.words()[big.findReg(REG_A6XX_SP_CS_CTRL_REG1)]), 7u);
@@ -934,7 +1058,7 @@ diff --git a/validation/compute_test.cpp b/validation/compute_test.cpp
      tg.sharedBytes = 32 * 1024 + 1;
      Encoded over(r, kernels::fill_id, kGroups16, nullptr, tg);
      CHECK(!over.ok);
-@@ -532,7 +536,9 @@
+@@ -532,7 +536,9 @@ TEST(an_event_with_the_timestamp_bit_writes_a_timestamp_not_the_value) {
  TEST(the_fake_refuses_id_registers_whose_two_copies_differ) {
      Rig r;
      auto out = buffer(r, 4096, 0);
@@ -945,7 +1069,7 @@ diff --git a/validation/compute_test.cpp b/validation/compute_test.cpp
      CHECK(e.ok);
      std::vector<uint32_t> words = e.stream.words();
      // find the SP_CS_CNTL_0 write and change its local id register
-@@ -1309,7 +1315,7 @@
+@@ -1309,7 +1315,7 @@ TEST(a_kernel_longer_than_the_instruction_cache_gets_the_instrlen_workaround) {
          CHECK(cb->status() == CommandBuffer::kCompleted);
      }
      {
@@ -954,7 +1078,7 @@ diff --git a/validation/compute_test.cpp b/validation/compute_test.cpp
          CHECK(e.ok);
          CHECK(e.findReg(a6xx::REG_A6XX_SP_FS_INSTRLEN) == size_t(-1));
          size_t before = 0, after = 0;
-@@ -1317,8 +1323,8 @@
+@@ -1317,8 +1323,8 @@ TEST(a_kernel_longer_than_the_instruction_cache_gets_the_instrlen_workaround) {
          CHECK_EQ(before + after, size_t(0));
          // the same kernel with its preload cut below its length is fetched past the preload, and gets it
          compute::Options cut;
@@ -966,9 +1090,10 @@ diff --git a/validation/compute_test.cpp b/validation/compute_test.cpp
          CHECK(f.findReg(a6xx::REG_A6XX_SP_FS_INSTRLEN) != size_t(-1));
      }
 diff --git a/validation/render_test.cpp b/validation/render_test.cpp
+index 8e80c3f..7990eb4 100644
 --- a/validation/render_test.cpp
 +++ b/validation/render_test.cpp
-@@ -697,11 +697,11 @@
+@@ -697,11 +697,11 @@ TEST(render_encodes_the_first_triangles_registers) {
      CHECK_EQ(e.reg(REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR), uint32_t(border));
      CHECK_EQ(e.reg(REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR + 1), uint32_t(border >> 32));
      CHECK_EQ(e.reg(REG_A6XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR), uint32_t(border));
@@ -982,7 +1107,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
          pm4::Header before = pm4::decode(w[ccu - 2]);
          CHECK(before.kind == pm4::Header::kCommand && before.opcode == pm4::kWaitForIdle && before.count == 0);
      }
-@@ -1005,7 +1005,7 @@
+@@ -1005,7 +1005,7 @@ TEST(render_options_switch_each_group_and_each_alternative) {
          CHECK_EQ(e.find(CP_SET_DRAW_STATE), size_t(-1));
          CHECK_EQ(e.reg(REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR), Encoded::kNone);
          CHECK_EQ(e.writes(REG_A6XX_RB_ALPHA_CONTROL), 1u);   // blendZsa's alone
@@ -991,7 +1116,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
          CHECK(e.stream.size() < whole.stream.size());
      }
      {
-@@ -1015,7 +1015,7 @@
+@@ -1015,7 +1015,7 @@ TEST(render_options_switch_each_group_and_each_alternative) {
      }
      {
          Encoded e = with([](render::Options& o) { o.ccuConcurrentResolve = true; });
@@ -1000,7 +1125,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
      }
      {
          Encoded e = with([](render::Options& o) { o.passBegin = false; });
-@@ -1899,7 +1899,7 @@
+@@ -1899,7 +1899,7 @@ TEST(the_fake_refuses_a_draw_with_msaa_without_the_ccu_cntl_or_without_its_flush
          Twin w;
          size_t ccu = w.e.findReg(REG_A6XX_RB_CCU_CNTL);
          w.words[ccu - 2] = pm4::type7(pm4::kNop, 0);   // the WFI before it, gone
@@ -1009,7 +1134,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
      }
      {
          Twin w;
-@@ -2217,8 +2217,8 @@
+@@ -2217,8 +2217,8 @@ TEST(a_stage_that_wants_private_memory_gets_the_queues) {
      auto scratch = r.queue->privateMemory(64, false, &pm, &why);
      CHECK(scratch != nullptr);
      CHECK_EQ(pm.perFiber, 512u);
@@ -1020,7 +1145,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
      Bindings fsb;
      fsb.privateMemory = pm;
      Encoded e(r, p, pass, wholeDraw(3), render::Options{}, Bindings{}, fsb);
-@@ -2226,8 +2226,8 @@
+@@ -2226,8 +2226,8 @@ TEST(a_stage_that_wants_private_memory_gets_the_queues) {
      if (!e.ok) std::printf("       %s\n", e.error.c_str());
      CHECK_EQ(e.reg(REG_A6XX_SP_FS_OBJ_FIRST_EXEC_OFFSET + 3), A6XX_SP_CS_PVT_MEM_PARAM_MEMSIZEPERITEM(512));
      CHECK_EQ(e.reg(REG_A6XX_SP_FS_OBJ_FIRST_EXEC_OFFSET + 4), uint32_t(scratch->gpuAddress()));
@@ -1031,7 +1156,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
      CHECK_EQ(e.reg(REG_A6XX_SP_VS_OBJ_FIRST_EXEC_OFFSET + 4), 0u);
      CHECK_EQ(e.reg(REG_A6XX_SP_VS_PVT_MEM_HW_STACK_OFFSET), 0u);
      auto cb = drawOnce(r, p, pass, wholeDraw(3));
-@@ -4924,7 +4924,7 @@
+@@ -4924,7 +4924,7 @@ TEST(a_draw_that_reads_its_target_gets_the_target_as_a_texture_and_a_barrier_bef
      CHECK_EQ((gw[0] & A6XX_TEX_CONST_0_TILE_MODE__MASK) >> A6XX_TEX_CONST_0_TILE_MODE__SHIFT, uint32_t(TILE6_2));
      CHECK_EQ(gw[0] & A6XX_TEX_CONST_0_SWAP__MASK, 0u);
      CHECK_EQ((gw[2] & A6XX_TEX_CONST_2_PITCH__MASK) >> A6XX_TEX_CONST_2_PITCH__SHIFT, 64u * 4);
@@ -1040,7 +1165,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
      pm4::Stream gb;
      std::string gwhy;
      auto gt = newBuffer(*r.gpu, render::kTableBytes, &gwhy);
-@@ -5161,7 +5161,7 @@
+@@ -5161,7 +5161,7 @@ TEST(a_program_longer_than_the_instruction_cache_is_preloaded_in_part) {
          const uint32_t type = (d0 & a6xx::CP_LOAD_STATE6_0_STATE_TYPE__MASK) >> a6xx::CP_LOAD_STATE6_0_STATE_TYPE__SHIFT;
          const uint32_t block = (d0 & a6xx::CP_LOAD_STATE6_0_STATE_BLOCK__MASK) >> a6xx::CP_LOAD_STATE6_0_STATE_BLOCK__SHIFT;
          if (type == a6xx::ST6_SHADER && block == a6xx::SB6_FS_SHADER) {
@@ -1049,7 +1174,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
              w[i + 1] = (d0 & ~a6xx::CP_LOAD_STATE6_0_NUM_UNIT__MASK) | a6xx::CP_LOAD_STATE6_0_NUM_UNIT(128);
              found = true;
          }
-@@ -5954,7 +5954,7 @@
+@@ -5954,7 +5954,7 @@ TEST(the_gmem_plan_fits_the_bins_in_gmem_and_covers_the_target) {
          std::string why;
          CHECK(render::gmemPlan(a, &p, &why));
          const uint32_t bpp = t->info().bytesPerPixel;
@@ -1058,7 +1183,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
          CHECK(uint64_t(p.binW) * p.binH * bpp <= a6xx::kGmemCcuColorOffset);
          CHECK(p.cols * p.binW >= w && (p.cols - 1) * p.binW < w && p.rows * p.binH >= h && (p.rows - 1) * p.binH < h);
          std::printf("       %ux%u %s: %u x %u tiles of %u x %u\n", w, h, t->info().name, p.cols, p.rows, p.binW, p.binH);
-@@ -5966,7 +5966,7 @@
+@@ -5966,7 +5966,7 @@ TEST(the_gmem_plan_fits_the_bins_in_gmem_and_covers_the_target) {
          a.color0 = t.get();
          render::GmemPlan p;
          CHECK(render::gmemPlan(a, &p, nullptr));
@@ -1067,7 +1192,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
      }
      // what stays in sysmem: a second colour attachment of another size, an integer target
      {
-@@ -6142,7 +6142,7 @@
+@@ -6142,7 +6142,7 @@ TEST(a_pass_of_two_attachments_in_gmem_loads_and_stores_those_drawn) {
          a.more[0].load = LoadAction::kLoad;
          render::GmemPlan p;
          CHECK(render::gmemPlan(a, &p, nullptr));
@@ -1076,7 +1201,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
          auto cb = r.queue->commandBuffer();
          CHECK(cb->draw(both ? mrt : flatProgram(), a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
          CHECK(cb->draw(both ? mrt : flatProgram(), a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
-@@ -6154,7 +6154,7 @@
+@@ -6154,7 +6154,7 @@ TEST(a_pass_of_two_attachments_in_gmem_loads_and_stores_those_drawn) {
          if (s.faults) std::printf("       %s\n", s.lastFault.c_str());
          CHECK_EQ(cb->counts().gmemPasses, 1u);
          const uint32_t per = both ? 2 : 1;
@@ -1085,7 +1210,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
          CHECK_EQ(p.tiles(), 52u);
          CHECK(s.tiles == tiles && s.tileLoads == per * tiles && s.tileStores == per * tiles);
          CHECK_EQ(coordsWrong(*t), 0u);
-@@ -6189,7 +6189,7 @@
+@@ -6189,7 +6189,7 @@ TEST(gmem_goes_to_the_attachments_the_tiles_touch) {
      render::gmemShare(&q, 1);
      const uint32_t area[4] = {0, 0, 827, 1791};
      CHECK(render::gmemTiles(&q, area));
@@ -1094,7 +1219,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
      CHECK(q.rows * q.binH >= 1792 && q.binH * 832 * 4 <= top);
  }
  
-@@ -6220,7 +6220,7 @@
+@@ -6220,7 +6220,7 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
          render::gmemShare(&two, 3);
          CHECK(render::gmemTiles(&all, whole) && render::gmemTiles(&two, whole));
          CHECK(all.tiles() == 56 && all.binH == 32);
@@ -1103,7 +1228,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
          CHECK(two.room[0] >= two.binW * two.binH * 4 && two.room[1] >= two.binW * two.binH * 8 && two.base[0] + two.room[0] <= two.base[1]);
      }
      auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
-@@ -6255,11 +6255,11 @@
+@@ -6255,11 +6255,11 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
      auto [c1, tiles1] = frame({&mrt, &mrt}, 0);
      auto [c2, tiles2] = frame({&mrt, &mrt}, 0);
      CHECK(c1.gmemPasses == 1 && c2.gmemPasses == 1 && c2.passes == 1);
@@ -1117,7 +1242,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
      // a like that drew into the screen alone for a while (kLikelyTimes), then a draw into the second: the pass ends at it
      for (uint32_t i = 0; i < CommandQueue::kLikelyTimes; i++) frame({&flat, &flat}, 0);
      auto [c4, tiles4] = frame({&flat, &mrt, &mrt}, 0);
-@@ -6315,7 +6315,7 @@
+@@ -6315,7 +6315,7 @@ TEST(an_attachment_written_for_nothing_has_no_bin) {
      auto [c2, tiles2] = frame(CommandBuffer::kGmemKeepDead);
      auto [c3, tiles3] = frame(0);
      auto [c4, tiles4] = frame(0);
@@ -1126,7 +1251,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
      CHECK_EQ(tiles2, 78u);
      CHECK(c3.gmemPasses == 1 && c3.passes == 1 && c4.passes == 1);
      CHECK(tiles3 < tiles2 && tiles3 * 2 < tiles2 + 8);
-@@ -6872,8 +6872,8 @@
+@@ -6872,8 +6872,8 @@ TEST(square_bins_draw_what_strips_draw) {
          render::GmemPlan ps, pq;
          CHECK(render::gmemPlan(a, &ps, nullptr));
          CHECK(render::gmemPlan(a, &pq, nullptr, ~0u, true));
@@ -1137,7 +1262,7 @@ diff --git a/validation/render_test.cpp b/validation/render_test.cpp
          CHECK(pq.tiles() <= ps.tiles() * 5 / 4);
          std::printf("       Maps' pass: strips %ux%u x %u, square %ux%u x %u\n", ps.binW, ps.binH, ps.tiles(), pq.binW, pq.binH, pq.tiles());
      }
-@@ -7205,7 +7205,7 @@
+@@ -7205,7 +7205,7 @@ TEST(a_draw_in_a_multisample_tile_fetches_its_bin_and_tests_its_depth_there) {
      CHECK_EQ((t[0] & A6XX_TEX_CONST_0_TILE_MODE__MASK) >> A6XX_TEX_CONST_0_TILE_MODE__SHIFT, uint32_t(TILE6_2));
      CHECK_EQ(t[0] & A6XX_TEX_CONST_0_SAMPLES__MASK, A6XX_TEX_CONST_0_SAMPLES(MSAA_FOUR));
      CHECK_EQ(t[2], A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(plan.binW * 16));
